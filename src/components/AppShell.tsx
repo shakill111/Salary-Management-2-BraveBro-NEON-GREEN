@@ -6,6 +6,7 @@ import {
   BarChart3,
   Bell,
   BookOpen,
+  Bug,
   Calculator,
   CalendarDays,
   CalendarHeart,
@@ -18,11 +19,14 @@ import {
   Globe,
   Headphones,
   Home,
+  Inbox,
   KeyRound,
+  LifeBuoy,
   LogIn,
   LogOut,
   Menu,
   MessageCircle,
+  MessageSquarePlus,
   PhoneCall,
   RefreshCw,
   Scale,
@@ -47,8 +51,20 @@ import { HolidayAdjustmentsModal } from './HolidayAdjustmentsModal';
 import { InfoHintButton } from './InfoHintButton';
 import { LanguageToggle } from './LanguageToggle';
 import { PWAInstallPromptSheet } from './PWAInstallPromptSheet';
+import { FeaturePausedCard, MaintenanceScreen } from './PlatformStatusViews';
 import { SkeletonLoader } from './SkeletonLoader';
 import { ThemeToggle } from './ThemeToggle';
+import {
+  fetchFeatureFlags,
+  fetchPublicPlatformConfig,
+  type PublicPlatformConfig,
+} from '../services/platformConfigService';
+import { fetchMySupportUnreadSummary } from '../services/supportService';
+import {
+  SUPPORT_COUNTS_UPDATED_EVENT,
+  getFeatureFlagKeyForWorkerPath,
+  isMaintenanceWindowActive,
+} from '../utils/supportHelpers';
 
 interface SidebarToggleRowProps {
   id: string;
@@ -124,6 +140,65 @@ export const AppShell: React.FC = () => {
   const [contactSheetOpen, setContactSheetOpen] = useState(false);
   const [logoutSheetOpen, setLogoutSheetOpen] = useState(false);
   const [shareSheetOpen, setShareSheetOpen] = useState(false);
+  const [platformConfig, setPlatformConfig] = useState<PublicPlatformConfig | null>(null);
+  const [featureFlags, setFeatureFlags] = useState<Record<string, boolean> | null>(null);
+  const [supportUnreadCount, setSupportUnreadCount] = useState(0);
+
+  const loadPlatformState = async (forceRefresh = false) => {
+    const [cfg, flags] = await Promise.all([
+      fetchPublicPlatformConfig(forceRefresh),
+      fetchFeatureFlags(forceRefresh),
+    ]);
+    setPlatformConfig(cfg);
+    setFeatureFlags(flags);
+  };
+
+  useEffect(() => {
+    void loadPlatformState(false);
+  }, []);
+
+  useEffect(() => {
+    if (isDemoAccount || !user?.id) {
+      setSupportUnreadCount(0);
+      return;
+    }
+
+    let cancelled = false;
+    const refreshUnread = async () => {
+      const summary = await fetchMySupportUnreadSummary({
+        userId: user.id,
+        isDemo: isDemoAccount,
+      });
+      if (!cancelled) {
+        setSupportUnreadCount(summary.totalUnread);
+      }
+    };
+
+    void refreshUnread();
+
+    const onFocusOrEvent = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshUnread();
+      }
+    };
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshUnread();
+      }
+    }, 60_000);
+
+    window.addEventListener('focus', onFocusOrEvent);
+    window.addEventListener(SUPPORT_COUNTS_UPDATED_EVENT, refreshUnread);
+    document.addEventListener('visibilitychange', onFocusOrEvent);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', onFocusOrEvent);
+      window.removeEventListener(SUPPORT_COUNTS_UPDATED_EVENT, refreshUnread);
+      document.removeEventListener('visibilitychange', onFocusOrEvent);
+    };
+  }, [isDemoAccount, location.pathname, user?.id]);
 
   useOverlayLayer({
     id: 'app-mobile-drawer',
@@ -452,20 +527,66 @@ export const AppShell: React.FC = () => {
               <ChevronRight className="w-4 h-4 text-[var(--text-muted)] shrink-0" aria-hidden="true" />
             </button>
 
-            <button
-              type="button"
-              onClick={() => {
+            <NavLink
+              to="/support"
+              replace={isMobileDrawer}
+              onClick={(e) => {
+                if (location.pathname === '/support') {
+                  if (isMobileDrawer) e.preventDefault();
+                  setSidebarOpen(false);
+                  return;
+                }
+                overlayHistory?.prepareRouteExit();
                 setSidebarOpen(false);
-                setContactSheetOpen(true);
               }}
-              className="w-full min-h-[var(--btn-h-sm)] flex items-center justify-between gap-2 rounded-control px-3 py-2 text-[length:var(--btn-text-sm)] font-semibold tracking-tight text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-2)] transition-colors"
+              className={({ isActive }) =>
+                `w-full min-h-[var(--btn-h-sm)] flex items-center justify-between gap-2 rounded-control px-3 py-2 text-[length:var(--btn-text-sm)] tracking-tight transition-colors ${
+                  isActive
+                    ? 'bg-[#090D0A] text-[#B8FF35] dark:bg-[#B8FF35] dark:text-[#090D0A] font-bold'
+                    : 'font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-2)]'
+                }`
+              }
             >
-              <span className="flex items-center gap-3 min-w-0">
-                <Headphones className="w-[17px] h-[17px] text-[var(--text-muted)] shrink-0" aria-hidden="true" />
-                <span className="truncate">{t('profile.contactUsBtn')}</span>
-              </span>
-              <ChevronRight className="w-4 h-4 text-[var(--text-muted)] shrink-0" aria-hidden="true" />
-            </button>
+              {({ isActive }) => (
+                <>
+                  <span className="flex items-center gap-3 min-w-0">
+                    <Headphones
+                      className={`w-[17px] h-[17px] shrink-0 ${
+                        isActive ? 'text-[#B8FF35] dark:text-[#090D0A]' : 'text-[var(--text-muted)]'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">
+                      {language === 'bn' ? 'সাপোর্ট, ফিডব্যাক ও বাগ' : 'Support & Feedback'}
+                    </span>
+                  </span>
+                  <span className="flex items-center gap-1.5 shrink-0">
+                    {supportUnreadCount > 0 && (
+                      <span
+                        className={`inline-flex min-w-[20px] h-5 items-center justify-center rounded-full px-1.5 text-[10.5px] font-bold tabular-nums ${
+                          isActive
+                            ? 'bg-[#B8FF35] text-[#090D0A] dark:bg-[#090D0A] dark:text-[#B8FF35]'
+                            : 'bg-[#090D0A] text-[#B8FF35] dark:bg-[#B8FF35] dark:text-[#090D0A]'
+                        }`}
+                        aria-label={
+                          language === 'bn'
+                            ? `${formatNumberLocalized(supportUnreadCount, language)}টি নতুন আপডেট`
+                            : `${supportUnreadCount} unread updates`
+                        }
+                      >
+                        {formatNumberLocalized(supportUnreadCount > 99 ? 99 : supportUnreadCount, language)}
+                      </span>
+                    )}
+                    <ChevronRight
+                      className={`w-4 h-4 shrink-0 ${
+                        isActive ? 'text-[#B8FF35] dark:text-[#090D0A]' : 'text-[var(--text-muted)]'
+                      }`}
+                      aria-hidden="true"
+                    />
+                  </span>
+                </>
+              )}
+            </NavLink>
 
             <NavLink
               to="/privacy-policy"
@@ -674,6 +795,22 @@ export const AppShell: React.FC = () => {
     </div>
   );
 
+  const maintenanceActive = isMaintenanceWindowActive(platformConfig?.maintenance);
+  const currentFlagKey = getFeatureFlagKeyForWorkerPath(location.pathname);
+  const isCurrentRoutePaused = Boolean(currentFlagKey && featureFlags?.[currentFlagKey] === false);
+
+  if (maintenanceActive && !location.pathname.startsWith('/support')) {
+    return (
+      <MaintenanceScreen
+        config={platformConfig!.maintenance!}
+        language={language}
+        onRetry={() => {
+          void loadPlatformState(true);
+        }}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <PWAInstallPromptSheet />
@@ -804,11 +941,23 @@ export const AppShell: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setSidebarOpen(true)}
-                aria-label={t('nav.openMenu')}
+                aria-label={
+                  supportUnreadCount > 0
+                    ? `${t('nav.openMenu')} (${supportUnreadCount})`
+                    : t('nav.openMenu')
+                }
                 aria-expanded={sidebarOpen}
-                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-control border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--border-strong)] active:scale-[0.98] transition-transform shrink-0"
+                className="relative min-h-[38px] min-w-[38px] flex items-center justify-center rounded-control border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--border-strong)] active:scale-[0.98] transition-transform shrink-0"
               >
                 <Menu className="w-5 h-5" aria-hidden="true" />
+                {supportUnreadCount > 0 && (
+                  <span
+                    className="absolute -top-1 -right-1 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[#090D0A] dark:bg-[#B8FF35] px-1 text-[10px] font-bold text-[#B8FF35] dark:text-[#090D0A] ring-2 ring-[var(--bg-surface)] tabular-nums"
+                    aria-hidden="true"
+                  >
+                    {supportUnreadCount > 9 ? '9+' : formatNumberLocalized(supportUnreadCount, language)}
+                  </span>
+                )}
               </button>
 
               <NavLink
@@ -838,7 +987,7 @@ export const AppShell: React.FC = () => {
               transition={{ duration: 0.08, ease: [0.2, 0, 0, 1] }}
             >
               <Suspense fallback={<SkeletonLoader />}>
-                <Outlet />
+                {isCurrentRoutePaused ? <FeaturePausedCard language={language} /> : <Outlet />}
               </Suspense>
             </motion.div>
           </main>
@@ -945,21 +1094,68 @@ export const AppShell: React.FC = () => {
         </div>
       </BottomSheet>
 
-      {/* BottomSheet: Contact Support */}
+      {/* BottomSheet: Contact Support Hub */}
       <BottomSheet
         isOpen={contactSheetOpen}
         onClose={() => setContactSheetOpen(false)}
-        title={t('profile.contactUsBtn')}
+        title={language === 'bn' ? 'সাপোর্ট, ফিডব্যাক ও বাগ রিপোর্ট' : 'Support, Feedback & Bugs'}
         historyId="app-contact"
         onRestore={() => setContactSheetOpen(true)}
       >
-        <div className="space-y-4">
-          <p className="text-sm leading-relaxed text-[var(--text-secondary)]">{t('profile.contactUsDesc')}</p>
-          <div className="rounded-card glossy-subcard px-4 py-3 text-sm font-semibold text-[var(--text-primary)]">
-            {t('profile.supportEmailLabel')}
+        <div className="space-y-3">
+          <p className="text-xs leading-relaxed text-[var(--text-secondary)]">{t('profile.contactUsDesc')}</p>
+          <div className="grid grid-cols-1 gap-2">
+            {(
+              [
+                {
+                  to: '/support?tab=support',
+                  icon: LifeBuoy,
+                  label: language === 'bn' ? 'সাপোর্ট টিকেট পাঠান' : 'Submit Support Ticket',
+                },
+                {
+                  to: '/support?tab=feedback',
+                  icon: MessageSquarePlus,
+                  label: language === 'bn' ? 'ফিডব্যাক / ফিচার অনুরোধ' : 'Feedback / Feature Request',
+                },
+                {
+                  to: '/support?tab=bug_report',
+                  icon: Bug,
+                  label: language === 'bn' ? 'বাগ রিপোর্ট করুন' : 'Report a Bug',
+                },
+                {
+                  to: '/support?tab=my_tickets',
+                  icon: Inbox,
+                  label: language === 'bn' ? 'আমার টিকেট ও উত্তর' : 'My Tickets & Replies',
+                },
+              ] as const
+            ).map(({ to, icon: ItemIcon, label }) => (
+              <Link
+                key={to}
+                to={to}
+                replace
+                onClick={() => {
+                  overlayHistory?.prepareRouteExit();
+                  setContactSheetOpen(false);
+                }}
+                className="btn-md flex w-full items-center justify-between gap-2 rounded-control glossy-subcard px-3.5 text-[var(--text-primary)]"
+              >
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <ItemIcon className="h-4 w-4 text-accent-neon shrink-0" aria-hidden="true" />
+                  <span className="truncate">{label}</span>
+                </span>
+                <span className="flex items-center gap-1.5 shrink-0">
+                  {to === '/support?tab=my_tickets' && supportUnreadCount > 0 && (
+                    <span className="inline-flex min-w-[20px] h-5 items-center justify-center rounded-full bg-[#090D0A] text-[#B8FF35] dark:bg-[#B8FF35] dark:text-[#090D0A] px-1.5 text-[10.5px] font-bold tabular-nums">
+                      {formatNumberLocalized(supportUnreadCount > 99 ? 99 : supportUnreadCount, language)}
+                    </span>
+                  )}
+                  <ChevronRight className="h-4 w-4 text-[var(--text-muted)] shrink-0" aria-hidden="true" />
+                </span>
+              </Link>
+            ))}
           </div>
           <Link
-            to="/info"
+            to="/info?tab=helplines"
             replace
             onClick={(e) => {
               if (location.pathname === '/info') {

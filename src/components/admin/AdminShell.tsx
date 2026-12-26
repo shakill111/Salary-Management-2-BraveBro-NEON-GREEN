@@ -44,6 +44,11 @@ import { useAdminAuth } from '../../context/AdminAuthContext';
 import { useApp } from '../../context/AppContext';
 import { useOverlayHistory, useOverlayLayer } from '../../context/OverlayHistoryContext';
 import { getAdminRoleLabel, type AdminPermission } from '../../services/adminAuthHelpers';
+import { fetchAdminSupportCounts } from '../../services/adminService';
+import {
+  SUPPORT_COUNTS_UPDATED_EVENT,
+  type AdminSupportCounts,
+} from '../../utils/supportHelpers';
 import { BrandLogo } from '../BrandLogo';
 import { LanguageToggle } from '../LanguageToggle';
 
@@ -184,6 +189,47 @@ export const AdminShell: React.FC = () => {
   const prevHrefRef = useRef<string>(`${location.pathname}${location.search}`);
   const currentScrollKeyRef = useRef<string>(location.key || `${location.pathname}${location.search}`);
   const isRestoringScrollRef = useRef<boolean>(false);
+  const [supportCounts, setSupportCounts] = useState<AdminSupportCounts | null>(null);
+
+  useEffect(() => {
+    if (!can('view_support')) {
+      setSupportCounts(null);
+      return;
+    }
+
+    let cancelled = false;
+    const refreshCounts = async () => {
+      const res = await fetchAdminSupportCounts();
+      if (!cancelled && res.ok && res.data) {
+        setSupportCounts(res.data);
+      }
+    };
+
+    void refreshCounts();
+
+    const onFocusOrEvent = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshCounts();
+      }
+    };
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshCounts();
+      }
+    }, 60_000);
+
+    window.addEventListener('focus', onFocusOrEvent);
+    window.addEventListener(SUPPORT_COUNTS_UPDATED_EVENT, refreshCounts);
+    document.addEventListener('visibilitychange', onFocusOrEvent);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', onFocusOrEvent);
+      window.removeEventListener(SUPPORT_COUNTS_UPDATED_EVENT, refreshCounts);
+      document.removeEventListener('visibilitychange', onFocusOrEvent);
+    };
+  }, [can, location.pathname]);
 
   // Track live viewport width for responsive vs forced-desktop layout handling.
   useEffect(() => {
@@ -604,21 +650,59 @@ export const AdminShell: React.FC = () => {
                       }`
                     }
                   >
-                    {({ isActive }) => (
-                      <>
-                        <span
-                          className={`w-4 shrink-0 text-[10px] font-mono font-semibold tabular-nums text-left ${
-                            isActive ? 'text-white/90' : 'text-[#A1A1AA]'
-                          }`}
-                        >
-                          {serialText}
-                        </span>
-                        <Icon
-                          className={`h-3.5 w-3.5 shrink-0 ${isActive ? 'text-white' : 'text-[#D4D4D8]'}`}
-                        />
-                        <span className="truncate">{t(item.labelKey)}</span>
-                      </>
-                    )}
+                    {({ isActive }) => {
+                      let badgeCount = 0;
+                      let badgeIsNew = false;
+                      if (supportCounts) {
+                        if (item.to === '/admin/support') {
+                          badgeCount = supportCounts.supportNew > 0 ? supportCounts.supportNew : supportCounts.supportOpen;
+                          badgeIsNew = supportCounts.supportNew > 0;
+                        } else if (item.to === '/admin/support/feedback') {
+                          badgeCount = supportCounts.feedbackNew > 0 ? supportCounts.feedbackNew : supportCounts.feedbackOpen;
+                          badgeIsNew = supportCounts.feedbackNew > 0;
+                        } else if (item.to === '/admin/support/bugs') {
+                          badgeCount = supportCounts.bugNew > 0 ? supportCounts.bugNew : supportCounts.bugOpen;
+                          badgeIsNew = supportCounts.bugNew > 0;
+                        }
+                      }
+                      return (
+                        <>
+                          <span
+                            className={`w-4 shrink-0 text-[10px] font-mono font-semibold tabular-nums text-left ${
+                              isActive ? 'text-white/90' : 'text-[#A1A1AA]'
+                            }`}
+                          >
+                            {serialText}
+                          </span>
+                          <Icon
+                            className={`h-3.5 w-3.5 shrink-0 ${isActive ? 'text-white' : 'text-[#D4D4D8]'}`}
+                          />
+                          <span className="truncate flex-1 min-w-0">{t(item.labelKey)}</span>
+                          {badgeCount > 0 && (
+                            <span
+                              className={`shrink-0 inline-flex min-w-[18px] h-[18px] items-center justify-center rounded px-1 text-[10px] font-bold tabular-nums ${
+                                isActive
+                                  ? 'bg-white text-[#E5484D]'
+                                  : badgeIsNew
+                                    ? 'bg-[#E5484D] text-white'
+                                    : 'bg-[#27272A] text-[#E4E4E7]'
+                              }`}
+                              title={
+                                badgeIsNew
+                                  ? isBn
+                                    ? `${badgeCount}টি নতুন`
+                                    : `${badgeCount} new`
+                                  : isBn
+                                    ? `${badgeCount}টি খোলা`
+                                    : `${badgeCount} open`
+                              }
+                            >
+                              {badgeCount > 99 ? '99+' : badgeCount}
+                            </span>
+                          )}
+                        </>
+                      );
+                    }}
                   </NavLink>
                 );
               })}
@@ -718,10 +802,24 @@ export const AdminShell: React.FC = () => {
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
-              aria-label={isBn ? 'মেনু খুলুন' : 'Open menu'}
-              className={`${useMobileShellLayout ? 'inline-flex' : 'hidden'} rounded-[var(--admin-radius-control)] border border-[#3F3F46] bg-[#27272A] p-1.5 text-white hover:bg-[#32323B] shrink-0`}
+              aria-label={
+                supportCounts && supportCounts.allNew > 0
+                  ? `${isBn ? 'মেনু খুলুন' : 'Open menu'} (${supportCounts.allNew})`
+                  : isBn
+                    ? 'মেনু খুলুন'
+                    : 'Open menu'
+              }
+              className={`relative ${useMobileShellLayout ? 'inline-flex' : 'hidden'} rounded-[var(--admin-radius-control)] border border-[#3F3F46] bg-[#27272A] p-1.5 text-white hover:bg-[#32323B] shrink-0`}
             >
               <Menu className="h-4.5 w-4.5" />
+              {supportCounts && supportCounts.allNew > 0 && (
+                <span
+                  className="absolute -top-1.5 -right-1.5 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[#E5484D] px-1 text-[10px] font-bold text-white ring-2 ring-[#09090B] tabular-nums"
+                  aria-hidden="true"
+                >
+                  {supportCounts.allNew > 9 ? '9+' : supportCounts.allNew}
+                </span>
+              )}
             </button>
             <div className="flex items-center gap-2 text-[13px] min-w-0">
               <span className="inline-flex h-6 w-6 items-center justify-center rounded-[var(--admin-radius-control)] bg-[#E5484D] text-white shrink-0" aria-hidden="true">
@@ -738,6 +836,27 @@ export const AdminShell: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {can('view_support') && supportCounts && supportCounts.allNew > 0 && (
+              <Link
+                to="/admin/support"
+                title={
+                  isBn
+                    ? `${supportCounts.allNew}টি নতুন টিকেট এসেছে`
+                    : `${supportCounts.allNew} new tickets waiting`
+                }
+                aria-label={
+                  isBn
+                    ? `${supportCounts.allNew}টি নতুন সাপোর্ট টিকেট`
+                    : `${supportCounts.allNew} new support tickets`
+                }
+                className="btn-sm h-[38px] px-2.5 rounded-[var(--admin-radius-control)] border border-[#E5484D]/70 bg-[#1B1113] text-white hover:bg-[#E5484D] transition-colors inline-flex items-center gap-1.5 shrink-0"
+              >
+                <LifeBuoy className="h-3.5 w-3.5 text-[#FF6B70] shrink-0" aria-hidden="true" />
+                <span className="inline-flex min-w-[18px] h-[18px] items-center justify-center rounded bg-[#E5484D] px-1 text-[10px] font-bold text-white tabular-nums">
+                  {supportCounts.allNew > 99 ? '99+' : supportCounts.allNew}
+                </span>
+              </Link>
+            )}
             <button
               type="button"
               onClick={handleToggleViewMode}

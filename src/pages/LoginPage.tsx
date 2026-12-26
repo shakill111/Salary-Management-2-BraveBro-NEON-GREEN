@@ -22,6 +22,10 @@ import { PWAInstallButton } from '../components/PWAInstallButton';
 import { ThemeToggle } from '../components/ThemeToggle';
 import { useApp } from '../context/AppContext';
 import { recordAdminAuditLog } from '../services/adminService';
+import {
+  fetchPublicPlatformConfig,
+  type PublicPlatformConfig,
+} from '../services/platformConfigService';
 import type { Gender } from '../types/rmg';
 import {
   getPasswordMatchState,
@@ -31,7 +35,7 @@ import {
 type AuthMode = 'login' | 'signup' | 'forgot' | 'recovery';
 
 export const LoginPage: React.FC = () => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const {
     user,
     authLoading,
@@ -64,6 +68,27 @@ export const LoginPage: React.FC = () => {
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [attemptedSubmit, setAttemptedSubmit] = useState(false);
+  const [platformConfig, setPlatformConfig] = useState<PublicPlatformConfig | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void fetchPublicPlatformConfig().then((cfg) => {
+      if (active) setPlatformConfig(cfg);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const isBn = i18n.language === 'bn';
+  const signupDisabled = platformConfig?.registration?.signup_enabled === false;
+  const loginAnnouncement = isBn
+    ? platformConfig?.branding?.login_announcement_bn || platformConfig?.branding?.login_announcement_en || ''
+    : platformConfig?.branding?.login_announcement_en || platformConfig?.branding?.login_announcement_bn || '';
+  const registrationNotice = isBn
+    ? platformConfig?.registration?.notice_bn || platformConfig?.registration?.notice_en || ''
+    : platformConfig?.registration?.notice_en || platformConfig?.registration?.notice_bn || '';
+  const customFooterText = platformConfig?.branding?.footer_text?.trim() || '';
 
   useEffect(() => {
     if (isPasswordRecovery) {
@@ -174,6 +199,15 @@ export const LoginPage: React.FC = () => {
 
   const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (signupDisabled) {
+      toast.error(
+        registrationNotice ||
+          (isBn
+            ? 'নতুন অ্যাকাউন্ট রেজিস্ট্রেশন সাময়িকভাবে বন্ধ আছে।'
+            : 'New account registrations are currently paused.')
+      );
+      return;
+    }
     setAttemptedSubmit(true);
     const trimmed = email.trim();
     if (!isValidEmailAddress(trimmed)) {
@@ -342,6 +376,11 @@ export const LoginPage: React.FC = () => {
 
         {/* Right Auth Card */}
         <div className="rounded-card glossy-card p-6 sm:p-8 flex flex-col justify-center overflow-hidden">
+          {loginAnnouncement && (
+            <div className="mb-4 rounded-control border border-[#75E900]/45 bg-[#75E900]/10 px-3.5 py-2.5 text-xs font-semibold text-[var(--text-primary)] leading-relaxed">
+              {loginAnnouncement}
+            </div>
+          )}
           {mode !== 'forgot' && mode !== 'recovery' && (
             <div className="grid grid-cols-2 gap-1 p-1 app-control border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] mb-5">
               <button
@@ -511,6 +550,7 @@ export const LoginPage: React.FC = () => {
                       type="email"
                       autoComplete="email"
                       enterKeyHint="next"
+                      disabled={signupDisabled}
                       value={email}
                       onChange={(e) => {
                         setEmail(e.target.value);
@@ -684,10 +724,25 @@ export const LoginPage: React.FC = () => {
                   </AnimatePresence>
                 </div>
 
+                {(signupDisabled || registrationNotice) && (
+                  <div
+                    className={`rounded-control px-3 py-2.5 text-xs font-semibold leading-relaxed border ${
+                      signupDisabled
+                        ? 'border-[#FF8A24]/45 bg-[#FF8A24]/12 text-[var(--text-primary)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {registrationNotice ||
+                      (isBn
+                        ? 'নতুন অ্যাকাউন্ট রেজিস্ট্রেশন সাময়িকভাবে বন্ধ আছে। অনুগ্রহ করে পরে আবার চেষ্টা করুন।'
+                        : 'New account registrations are temporarily paused. Please check back later.')}
+                  </div>
+                )}
+
                 <button
                   type="submit"
-                  disabled={submitting}
-                  className="btn-md w-full liquid-neon-btn px-4 py-2.5 flex items-center justify-center gap-2"
+                  disabled={submitting || signupDisabled}
+                  className="btn-md w-full liquid-neon-btn px-4 py-2.5 flex items-center justify-center gap-2 disabled:opacity-55"
                 >
                   <span>{t('auth.signUpBtn')}</span>
                   <ArrowRight className="w-4 h-4 shrink-0" aria-hidden="true" />
@@ -997,7 +1052,10 @@ export const LoginPage: React.FC = () => {
             </p>
           )}
 
-          <div className="mt-4 text-center">
+          <div className="mt-4 text-center space-y-1.5">
+            {customFooterText && (
+              <p className="text-[11px] font-medium text-[var(--text-muted)]">{customFooterText}</p>
+            )}
             <Link
               to="/privacy-policy"
               className="text-xs font-bold text-[var(--text-muted)] hover:text-accent-neon underline underline-offset-4"

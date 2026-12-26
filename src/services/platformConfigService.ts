@@ -184,3 +184,179 @@ export function clearLiveAdsCache(): void {
   cachedLiveAds = null;
   cachedLiveAdsAt = 0;
 }
+
+// -----------------------------------------------------------------------------
+// Published Content CMS (Policies, Terms, FAQs, Guides, Help, Notices)
+// -----------------------------------------------------------------------------
+let cachedContent: import('../types/admin').ContentItem[] | null = null;
+let cachedContentAt = 0;
+let inflightContent: Promise<import('../types/admin').ContentItem[]> | null = null;
+
+export async function fetchPublishedContentItems(
+  types?: import('../types/admin').ContentItemType[],
+  forceRefresh = false
+): Promise<import('../types/admin').ContentItem[]> {
+  if (!isSupabaseConfigured || !supabase) return [];
+
+  const now = Date.now();
+  let items: import('../types/admin').ContentItem[] = [];
+
+  if (!forceRefresh && cachedContent !== null && now - cachedContentAt < CACHE_TTL_MS) {
+    items = cachedContent;
+  } else if (inflightContent && !forceRefresh) {
+    items = await inflightContent;
+  } else {
+    inflightContent = (async () => {
+      try {
+        const { data, error } = await supabase
+          .from('content_items')
+          .select(
+            'id, slug, content_type, title_en, title_bn, body_en, body_bn, status, version, updated_by, published_at, created_at, updated_at'
+          )
+          .eq('status', 'published')
+          .order('published_at', { ascending: false, nullsFirst: false })
+          .order('updated_at', { ascending: false });
+
+        if (error || !Array.isArray(data)) return [];
+        const rows = data as import('../types/admin').ContentItem[];
+        cachedContent = rows;
+        cachedContentAt = Date.now();
+        return rows;
+      } catch {
+        return [];
+      } finally {
+        inflightContent = null;
+      }
+    })();
+    items = await inflightContent;
+  }
+
+  if (!types || types.length === 0) return items;
+  const allowSet = new Set(types);
+  return items.filter((item) => allowSet.has(item.content_type));
+}
+
+export function clearPublishedContentCache(): void {
+  cachedContent = null;
+  cachedContentAt = 0;
+}
+
+// -----------------------------------------------------------------------------
+// Official Platform Holidays (Read-only public reference managed by Admin)
+// -----------------------------------------------------------------------------
+let cachedHolidays: import('../types/admin').PlatformHoliday[] | null = null;
+let cachedHolidaysAt = 0;
+
+export async function fetchPublishedPlatformHolidays(
+  forceRefresh = false
+): Promise<import('../types/admin').PlatformHoliday[]> {
+  if (!isSupabaseConfigured || !supabase) return [];
+
+  const now = Date.now();
+  if (!forceRefresh && cachedHolidays !== null && now - cachedHolidaysAt < CACHE_TTL_MS) {
+    return cachedHolidays;
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('platform_holidays')
+      .select(
+        'id, holiday_date, name_en, name_bn, holiday_type, is_paid, effective_year, source_ref, is_active, created_at, updated_at'
+      )
+      .eq('is_active', true)
+      .order('holiday_date', { ascending: true });
+
+    if (error || !Array.isArray(data)) return [];
+    const rows = data as import('../types/admin').PlatformHoliday[];
+    cachedHolidays = rows;
+    cachedHolidaysAt = Date.now();
+    return rows;
+  } catch {
+    return [];
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Runtime Feature Flags (public.app_feature_flags — strictly fail-open)
+// -----------------------------------------------------------------------------
+let cachedFlags: Record<string, boolean> | null = null;
+let cachedFlagsAt = 0;
+let inflightFlags: Promise<Record<string, boolean> | null> | null = null;
+
+export async function fetchFeatureFlags(
+  forceRefresh = false
+): Promise<Record<string, boolean> | null> {
+  if (!isSupabaseConfigured || !supabase) return null;
+
+  const now = Date.now();
+  if (!forceRefresh && cachedFlags !== null && now - cachedFlagsAt < CACHE_TTL_MS) {
+    return cachedFlags;
+  }
+
+  if (inflightFlags && !forceRefresh) {
+    return inflightFlags;
+  }
+
+  inflightFlags = (async () => {
+    try {
+      const { data, error } = await supabase
+        .from('app_feature_flags')
+        .select('feature_key, is_enabled');
+
+      if (error || !Array.isArray(data)) return null;
+      const map: Record<string, boolean> = {};
+      for (const row of data) {
+        if (row && typeof row.feature_key === 'string') {
+          map[row.feature_key] = Boolean(row.is_enabled);
+        }
+      }
+      cachedFlags = map;
+      cachedFlagsAt = Date.now();
+      return map;
+    } catch {
+      return null;
+    } finally {
+      inflightFlags = null;
+    }
+  })();
+
+  return inflightFlags;
+}
+
+// -----------------------------------------------------------------------------
+// Sanitized Client Error Logger (public.system_error_logs — fail-silent)
+// -----------------------------------------------------------------------------
+export async function logSanitizedClientError(params: {
+  level?: 'warn' | 'error' | 'fatal';
+  source: string;
+  message: string;
+  route?: string;
+}): Promise<void> {
+  if (!isSupabaseConfigured || !supabase) return;
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const uid = sessionData?.session?.user?.id;
+    // Migration 018 restricts INSERT on system_error_logs to authenticated role
+    if (!uid) return;
+
+    const { sanitizeClientErrorMessage, sanitizeRoutePath } = await import(
+      '../utils/supportHelpers'
+    );
+
+    const route = sanitizeRoutePath(
+      params.route ?? (typeof window !== 'undefined' ? window.location.pathname : '/')
+    );
+
+    await supabase.from('system_error_logs').insert({
+      user_id: uid,
+      level: params.level ?? 'error',
+      source: params.source.slice(0, 60),
+      message: sanitizeClientErrorMessage(params.message),
+      route,
+      app_version: 'web',
+    });
+  } catch {
+    // Strictly fail-silent so error reporting never disrupts the user
+  }
+}
+

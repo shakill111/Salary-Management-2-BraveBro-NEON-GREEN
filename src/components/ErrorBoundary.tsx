@@ -2,6 +2,7 @@ import React from 'react';
 import { AlertTriangle, Home, RotateCcw } from 'lucide-react';
 import i18n from '../i18n';
 import { clearObsoleteShellCaches, isChunkLoadError } from '../utils/pwaLifecycle';
+import { logSanitizedClientError } from '../services/platformConfigService';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -24,6 +25,14 @@ export class ErrorBoundary extends React.Component<
       isChunkError: isChunkLoadError(error),
       recovering: false,
     };
+  }
+
+  componentDidCatch(error: Error): void {
+    void logSanitizedClientError({
+      level: isChunkLoadError(error) ? 'warn' : 'error',
+      source: 'ErrorBoundary',
+      message: error?.message || 'Unhandled React rendering error',
+    });
   }
 
   private handleReload = async () => {

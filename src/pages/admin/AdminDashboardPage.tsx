@@ -47,12 +47,19 @@ import {
 } from '../../components/admin/AdminUI';
 import { useAdminAuth } from '../../context/AdminAuthContext';
 import {
+  fetchAdminSupportCounts,
   fetchAuditLogs,
   fetchNotificationsAdmin,
   fetchPlatformStats,
   fetchSupportTickets,
 } from '../../services/adminService';
 import type { AdminAuditLog, PlatformStats, SupportTicket } from '../../types/admin';
+import {
+  getTicketCategoryLabel,
+  getTicketPriorityLabel,
+  getTicketStatusMeta,
+  type AdminSupportCounts,
+} from '../../utils/supportHelpers';
 import type { AppNotification } from '../../types/rmg';
 
 const TOOLTIP_STYLE: React.CSSProperties = {
@@ -76,6 +83,7 @@ export const AdminDashboardPage: React.FC = () => {
   const [ticketsError, setTicketsError] = useState<string | null>(null);
   const [announcements, setAnnouncements] = useState<AppNotification[]>([]);
   const [notifError, setNotifError] = useState<string | null>(null);
+  const [supportCounts, setSupportCounts] = useState<AdminSupportCounts | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -85,11 +93,12 @@ export const AdminDashboardPage: React.FC = () => {
     setLogsError(null);
     setTicketsError(null);
     setNotifError(null);
-    const [statsRes, logsRes, ticketsRes, notifRes] = await Promise.all([
+    const [statsRes, logsRes, ticketsRes, notifRes, countsRes] = await Promise.all([
       fetchPlatformStats(),
       can('view_audit_logs') ? fetchAuditLogs({ limit: 6 }) : Promise.resolve({ ok: true, data: [] }),
       can('view_support') ? fetchSupportTickets({ openOnly: true }) : Promise.resolve({ ok: true, data: [] }),
       can('manage_notifications') ? fetchNotificationsAdmin({ scope: 'global' }) : Promise.resolve({ ok: true, data: [] }),
+      can('view_support') ? fetchAdminSupportCounts() : Promise.resolve({ ok: true, data: null }),
     ]);
 
     if (statsRes.ok && statsRes.data) {
@@ -103,6 +112,7 @@ export const AdminDashboardPage: React.FC = () => {
     else if (!ticketsRes.ok) setTicketsError(('message' in ticketsRes ? ticketsRes.message : undefined) ?? 'Failed to load support tickets.');
     if (notifRes.ok && notifRes.data) setAnnouncements(notifRes.data.slice(0, 4));
     else if (!notifRes.ok) setNotifError(('message' in notifRes ? notifRes.message : undefined) ?? 'Failed to load announcements.');
+    if (countsRes.ok && countsRes.data) setSupportCounts(countsRes.data);
     setLoading(false);
   }, [can]);
 
@@ -198,8 +208,21 @@ export const AdminDashboardPage: React.FC = () => {
           <AdminStatCard
             label={isBn ? 'খোলা সাপোর্ট টিকেট' : 'Open Support Tickets'}
             value={stats ? stats.open_tickets.toLocaleString() : '—'}
+            hint={
+              supportCounts
+                ? isBn
+                  ? `${supportCounts.allNew}টি নতুন · বাগ ${supportCounts.bugNew}`
+                  : `${supportCounts.allNew} new · ${supportCounts.bugNew} bugs`
+                : undefined
+            }
             icon={<LifeBuoy className="h-3.5 w-3.5" />}
-            accent={stats && stats.open_tickets > 0 ? 'amber' : 'neutral'}
+            accent={
+              supportCounts && supportCounts.allNew > 0
+                ? 'red'
+                : stats && stats.open_tickets > 0
+                  ? 'amber'
+                  : 'neutral'
+            }
           />
         </Link>
       </div>
@@ -453,17 +476,17 @@ export const AdminDashboardPage: React.FC = () => {
               {openTickets.map((tk) => (
                 <Link
                   key={tk.id}
-                  to="/admin/support"
+                  to={`/admin/support?ticket=${encodeURIComponent(tk.id)}`}
                   className="py-2.5 flex items-center justify-between gap-3 text-xs hover:bg-[#1A1A20]/50 -mx-2 px-2 rounded-[var(--admin-radius-control)] transition-colors"
                 >
                   <div className="min-w-0">
                     <p className="font-medium text-[#F4F4F5] truncate">{tk.subject}</p>
                     <p className="text-[#71717A] truncate mt-0.5">
-                      {tk.user_email} · {tk.priority}
+                      {getTicketCategoryLabel(tk.category, isBn)} · {getTicketPriorityLabel(tk.priority, isBn)} · {tk.user_email}
                     </p>
                   </div>
-                  <span className={`font-medium shrink-0 capitalize ${statusTone(tk.status)}`}>
-                    {tk.status.replace('_', ' ')}
+                  <span className={`font-medium shrink-0 ${statusTone(tk.status)}`}>
+                    {getTicketStatusMeta(tk.status, isBn).label}
                   </span>
                 </Link>
               ))}

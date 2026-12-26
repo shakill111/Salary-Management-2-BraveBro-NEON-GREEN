@@ -1,5 +1,10 @@
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
-import { clearLiveAdsCache, clearPublicPlatformConfigCache } from './platformConfigService';
+import {
+  clearLiveAdsCache,
+  clearPublicPlatformConfigCache,
+  clearPublishedContentCache,
+} from './platformConfigService';
+import { computeAdminSupportCounts, type AdminSupportCounts } from '../utils/supportHelpers';
 import type {
   AdminAuditLog,
   AdminContextState,
@@ -984,6 +989,7 @@ export async function upsertContentItem(
 
   const { data, error } = await query;
   if (error) return mapError(error);
+  clearPublishedContentCache();
 
   const { updated_by: _ignored, ...logSnapshot } = payload;
   await recordAdminAuditLog({
@@ -1012,6 +1018,7 @@ export async function deleteContentItem(
     .maybeSingle();
   const { error } = await client.sb.from('content_items').delete().eq('id', id);
   if (error) return mapError(error);
+  clearPublishedContentCache();
   await recordAdminAuditLog({
     action: 'content_deleted',
     targetTable: 'public.content_items',
@@ -1283,13 +1290,40 @@ export async function fetchSupportTickets(params?: {
 }): Promise<AdminServiceResult<SupportTicket[]>> {
   const client = ensureClient();
   if (!client.ok) return client.res;
-  let query = client.sb.from('support_tickets').select('*').order('created_at', { ascending: false }).limit(100);
-  if (params?.category && params.category !== 'all') query = query.eq('category', params.category);
+  let query = client.sb
+    .from('support_tickets')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(250);
+  if (params?.category === 'group_support') {
+    query = query.in('category', ['support', 'contact']);
+  } else if (params?.category === 'group_feedback') {
+    query = query.in('category', ['feedback', 'feature_request']);
+  } else if (params?.category && params.category !== 'all') {
+    query = query.eq('category', params.category);
+  }
   if (params?.openOnly) query = query.not('status', 'in', '(resolved,closed)');
   else if (params?.status && params.status !== 'all') query = query.eq('status', params.status);
   const { data, error } = await query;
   if (error) return mapError(error);
   return { ok: true, data: (data ?? []) as SupportTicket[] };
+}
+
+export async function fetchAdminSupportCounts(): Promise<AdminServiceResult<AdminSupportCounts>> {
+  const client = ensureClient();
+  if (!client.ok) return client.res;
+  const { data, error } = await client.sb
+    .from('support_tickets')
+    .select('category, status')
+    .not('status', 'in', '(resolved,closed)')
+    .limit(500);
+  if (error) return mapError(error);
+  return {
+    ok: true,
+    data: computeAdminSupportCounts(
+      (data ?? []) as Array<{ category: SupportTicket['category']; status: SupportTicketStatus }>
+    ),
+  };
 }
 
 export async function updateSupportTicket(
@@ -1304,15 +1338,32 @@ export async function updateSupportTicket(
   const client = ensureClient();
   if (!client.ok) return client.res;
   const { data: sess } = await client.sb.auth.getSession();
+  const { data: existingRow } = await client.sb
+    .from('support_tickets')
+    .select('status, priority, admin_response, resolved_by, resolved_at')
+    .eq('id', params.id)
+    .maybeSingle();
+
   const resolved = params.status === 'resolved' || params.status === 'closed';
+  const wasResolved =
+    existingRow?.status === 'resolved' || existingRow?.status === 'closed';
+  const trimmedResponse = params.admin_response.trim().slice(0, 2500);
   const { data, error } = await client.sb
     .from('support_tickets')
     .update({
       status: params.status,
       priority: params.priority,
-      admin_response: params.admin_response.trim(),
-      resolved_by: resolved ? sess.session?.user?.id ?? null : null,
-      resolved_at: resolved ? new Date().toISOString() : null,
+      admin_response: trimmedResponse,
+      resolved_by: resolved
+        ? wasResolved && existingRow?.resolved_by
+          ? existingRow.resolved_by
+          : sess.session?.user?.id ?? null
+        : null,
+      resolved_at: resolved
+        ? wasResolved && existingRow?.resolved_at
+          ? existingRow.resolved_at
+          : new Date().toISOString()
+        : null,
     })
     .eq('id', params.id)
     .select()
@@ -1323,7 +1374,18 @@ export async function updateSupportTicket(
     action: 'support_ticket_updated',
     targetTable: 'public.support_tickets',
     targetId: params.id,
-    newValue: { status: params.status, priority: params.priority, has_response: Boolean(params.admin_response.trim()) },
+    previousValue: existingRow
+      ? {
+          status: existingRow.status,
+          priority: existingRow.priority,
+          has_response: Boolean(String(existingRow.admin_response ?? '').trim()),
+        }
+      : undefined,
+    newValue: {
+      status: params.status,
+      priority: params.priority,
+      has_response: Boolean(trimmedResponse),
+    },
     adminEmail: meta.adminEmail,
     adminRole: meta.adminRole,
   });
@@ -1348,6 +1410,8 @@ export async function addTicketNote(
 ): Promise<AdminServiceResult<SupportTicketNote>> {
   const client = ensureClient();
   if (!client.ok) return client.res;
+  const trimmedNote = params.note.trim().slice(0, 1500);
+  if (!trimmedNote) return { ok: false, errorCode: 'VALIDATION_ERROR', message: 'Note cannot be empty.' };
   const { data: sess } = await client.sb.auth.getSession();
   const uid = sess.session?.user?.id;
   if (!uid) return { ok: false, errorCode: 'UNAUTHORIZED', message: 'Not signed in' };
@@ -1358,7 +1422,7 @@ export async function addTicketNote(
       ticket_id: params.ticketId,
       admin_id: uid,
       admin_email: meta.adminEmail,
-      note: params.note.trim(),
+      note: trimmedNote,
     })
     .select()
     .single();

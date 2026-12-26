@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { motion } from 'motion/react';
 import {
@@ -29,6 +29,8 @@ import { NativeAdBanner } from '../components/NativeAdBanner';
 import { NotificationsSheet } from '../components/NotificationsSheet';
 import { SkeletonLoader } from '../components/SkeletonLoader';
 import { useApp } from '../context/AppContext';
+import { fetchMySupportUnreadSummary } from '../services/supportService';
+import { SUPPORT_COUNTS_UPDATED_EVENT } from '../utils/supportHelpers';
 import {
   DEFAULT_NIGHT_BILL_BDT,
   DEFAULT_SNACK_BILL_BDT,
@@ -106,6 +108,47 @@ export const DashboardPage: React.FC = () => {
   const [holidayModalOpen, setHolidayModalOpen] = useState(false);
   const [selectedDate, setSelectedDate] = useState(today);
   const [profilePromptDismissed, setProfilePromptDismissed] = useState(false);
+  const [supportUnreadCount, setSupportUnreadCount] = useState(0);
+
+  useEffect(() => {
+    if (isDemoAccount || !user?.id) {
+      setSupportUnreadCount(0);
+      return;
+    }
+
+    let cancelled = false;
+    const refreshSupportCount = async () => {
+      const summary = await fetchMySupportUnreadSummary({
+        userId: user.id,
+        isDemo: isDemoAccount,
+      });
+      if (!cancelled) {
+        setSupportUnreadCount(summary.totalUnread);
+      }
+    };
+
+    void refreshSupportCount();
+
+    const refreshIfVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshSupportCount();
+      }
+    };
+    const intervalId = window.setInterval(refreshIfVisible, 60_000);
+    window.addEventListener('focus', refreshIfVisible);
+    document.addEventListener('visibilitychange', refreshIfVisible);
+    window.addEventListener(SUPPORT_COUNTS_UPDATED_EVENT, refreshSupportCount);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', refreshIfVisible);
+      document.removeEventListener('visibilitychange', refreshIfVisible);
+      window.removeEventListener(SUPPORT_COUNTS_UPDATED_EVENT, refreshSupportCount);
+    };
+  }, [isDemoAccount, user?.id]);
+
+  const totalNotificationBadgeCount = unreadCount + supportUnreadCount;
 
   const openDailyLog = (opts: { date?: string; step?: 1 | 2; hasOt?: boolean }) => {
     setSelectedDate(opts.date ?? today);
@@ -454,11 +497,19 @@ export const DashboardPage: React.FC = () => {
             className="relative min-h-[44px] min-w-[44px] rounded-control glossy-card flex items-center justify-center text-[var(--text-primary)] hover:border-[#75E900]/50 active:scale-[0.98] transition-all"
           >
             <Bell className="w-5 h-5 text-accent-neon" aria-hidden="true" />
-            {unreadCount > 0 && (
+            {totalNotificationBadgeCount > 0 && (
               <span
-                className="absolute top-2.5 right-2.5 h-2.5 w-2.5 rounded-full bg-[#FF4545] ring-2 ring-[var(--bg-surface)]"
-                aria-label={`${unreadCount} unread`}
-              />
+                className="absolute -top-1 -right-1 inline-flex min-w-[20px] h-[20px] items-center justify-center rounded-full bg-[#FF4545] px-1 text-[10px] font-bold text-white tabular-nums ring-2 ring-[var(--bg-surface)]"
+                aria-label={
+                  language === 'bn'
+                    ? `${formatNumberLocalized(totalNotificationBadgeCount, language)}টি নতুন বিজ্ঞপ্তি`
+                    : `${totalNotificationBadgeCount} unread notifications`
+                }
+              >
+                {totalNotificationBadgeCount > 9
+                  ? '9+'
+                  : formatNumberLocalized(totalNotificationBadgeCount, language)}
+              </span>
             )}
           </button>
         </div>

@@ -1,8 +1,27 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Inbox, LifeBuoy, MessageSquare, RefreshCw, Save, StickyNote, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Clock3,
+  Copy,
+  Download,
+  History,
+  Inbox,
+  LifeBuoy,
+  MapPin,
+  MessageSquare,
+  RefreshCw,
+  Save,
+  Smartphone,
+  Sparkles,
+  StickyNote,
+  Tag,
+  X,
+} from 'lucide-react';
 import toast from 'react-hot-toast';
 import { useTranslation } from 'react-i18next';
+import { AdminHistoryDrawer } from '../../components/admin/AdminHistoryDrawer';
 import {
   AdminCard,
   AdminEmptyState,
@@ -10,10 +29,12 @@ import {
   AdminLoadingRows,
   AdminPageHeader,
   AdminSearchInput,
+  AdminStatCard,
 } from '../../components/admin/AdminUI';
 import { ModernSelect } from '../../components/ModernSelect';
 import { useAdminAuth } from '../../context/AdminAuthContext';
 import { useOverlayLayer } from '../../context/OverlayHistoryContext';
+import { buildCsvDocument } from '../../services/adminAuthHelpers';
 import {
   addTicketNote,
   fetchSupportTickets,
@@ -27,21 +48,51 @@ import type {
   SupportTicketPriority,
   SupportTicketStatus,
 } from '../../types/admin';
+import {
+  ADMIN_REPLY_TEMPLATES,
+  computeAdminSupportCounts,
+  computeSupportMetrics,
+  emitSupportCountsUpdated,
+  formatTicketAge,
+  getAffectedPageLabel,
+  getPriorityRank,
+  getTicketCategoryLabel,
+  getTicketPriorityLabel,
+  getTicketStatusMeta,
+  parseTicketMessage,
+  type AdminReplyTemplate,
+} from '../../utils/supportHelpers';
 
-type CategoryFilter = 'all' | SupportTicketCategory;
+type CategoryFilter =
+  | 'all'
+  | 'group_support'
+  | 'group_feedback'
+  | SupportTicketCategory;
+type QuickMetricFilter = 'all' | 'new' | 'active' | 'urgent_open' | 'resolved';
+type SortOption = 'newest' | 'oldest' | 'priority';
 
 const SUPPORT_CATEGORY_ROUTES: Partial<Record<CategoryFilter, string>> = {
   all: '/admin/support',
-  feedback: '/admin/support/feedback',
+  group_feedback: '/admin/support/feedback',
   bug_report: '/admin/support/bugs',
 };
 
 const VALID_QUERY_CATEGORIES: CategoryFilter[] = [
+  'group_support',
+  'group_feedback',
   'support',
   'feedback',
   'bug_report',
   'feature_request',
   'contact',
+];
+
+const QUICK_STATUS_OPTIONS: Array<{ value: SupportTicketStatus; labelBn: string; labelEn: string }> = [
+  { value: 'open', labelBn: 'খোলা', labelEn: 'Open' },
+  { value: 'in_progress', labelBn: 'চলমান', labelEn: 'In Progress' },
+  { value: 'waiting', labelBn: 'অপেক্ষমাণ', labelEn: 'Waiting' },
+  { value: 'resolved', labelBn: 'সমাধান', labelEn: 'Resolved' },
+  { value: 'closed', labelBn: 'বন্ধ', labelEn: 'Closed' },
 ];
 
 export const AdminSupportPage: React.FC<{ defaultCategory?: CategoryFilter }> = ({
@@ -56,6 +107,9 @@ export const AdminSupportPage: React.FC<{ defaultCategory?: CategoryFilter }> = 
 
   const [category, setCategory] = useState<CategoryFilter>(defaultCategory);
   const [statusFilter, setStatusFilter] = useState('all');
+  const [priorityFilter, setPriorityFilter] = useState<'all' | SupportTicketPriority>('all');
+  const [sortBy, setSortBy] = useState<SortOption>('newest');
+  const [quickFilter, setQuickFilter] = useState<QuickMetricFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [loading, setLoading] = useState(true);
@@ -65,11 +119,16 @@ export const AdminSupportPage: React.FC<{ defaultCategory?: CategoryFilter }> = 
   const [responseText, setResponseText] = useState('');
   const [nextStatus, setNextStatus] = useState<SupportTicketStatus>('open');
   const [nextPriority, setNextPriority] = useState<SupportTicketPriority>('normal');
+  const [replyLang, setReplyLang] = useState<'bn' | 'en'>(isBn ? 'bn' : 'en');
   const [notes, setNotes] = useState<SupportTicketNote[]>([]);
   const [notesError, setNotesError] = useState<string | null>(null);
   const [loadingNotes, setLoadingNotes] = useState(false);
   const [newNote, setNewNote] = useState('');
   const [busy, setBusy] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
+  const latestTicketIdRef = useRef<string | null>(null);
+  const lastOpenedDeepLinkRef = useRef<string | null>(null);
 
   useEffect(() => {
     const params = new URLSearchParams(location.search);
@@ -85,76 +144,257 @@ export const AdminSupportPage: React.FC<{ defaultCategory?: CategoryFilter }> = 
     id: 'admin-ticket-detail-drawer',
     isOpen: Boolean(activeTicket),
     onDismiss: () => {
-      if (!busy) setActiveTicket(null);
+      if (!busy && !historyOpen) setActiveTicket(null);
     },
   });
 
   useEffect(() => {
-    if (!activeTicket || busy) return;
+    if (!activeTicket || busy || historyOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setActiveTicket(null);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeTicket, busy]);
+  }, [activeTicket, busy, historyOpen]);
 
-  const loadTickets = useCallback(async () => {
-    setLoading(true);
-    setErrorMsg(null);
-    const res = await fetchSupportTickets({ category, status: statusFilter });
-    if (res.ok && res.data) setTickets(res.data);
-    else setErrorMsg(res.message ?? 'Apply Migration 018 to enable Support Tickets.');
-    setLoading(false);
-  }, [category, statusFilter]);
+  const loadTickets = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!opts?.silent) setLoading(true);
+      setErrorMsg(null);
+      // Fetch all statuses for the active category so KPI totals stay accurate during client-side filtering.
+      const res = await fetchSupportTickets({ category, status: 'all' });
+      if (res.ok && res.data) {
+        setTickets(res.data);
+        if (!opts?.silent) emitSupportCountsUpdated();
+      } else if (!opts?.silent) {
+        setErrorMsg(res.message ?? 'Apply Migration 018 to enable Support Tickets.');
+      }
+      if (!opts?.silent) setLoading(false);
+    },
+    [category]
+  );
 
   useEffect(() => {
     void loadTickets();
+    const refreshIfVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void loadTickets({ silent: true });
+      }
+    };
+    const intervalId = window.setInterval(refreshIfVisible, 60_000);
+    window.addEventListener('focus', refreshIfVisible);
+    document.addEventListener('visibilitychange', refreshIfVisible);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', refreshIfVisible);
+      document.removeEventListener('visibilitychange', refreshIfVisible);
+    };
   }, [loadTickets]);
 
-  const openTicket = async (t: SupportTicket) => {
-    setActiveTicket(t);
-    setResponseText(t.admin_response);
-    setNextStatus(t.status);
-    setNextPriority(t.priority);
-    setNewNote('');
-    setNotesError(null);
-    setLoadingNotes(true);
-    const nRes = await fetchTicketNotes(t.id);
-    if (nRes.ok && nRes.data) {
-      setNotes(nRes.data);
-    } else {
-      setNotes([]);
-      setNotesError(nRes.message ?? (isBn ? 'অভ্যন্তরীণ নোট লোড করা যায়নি।' : 'Failed to load internal notes.'));
-    }
-    setLoadingNotes(false);
-  };
+  const metrics = useMemo(() => computeSupportMetrics(tickets), [tickets]);
+  const categoryBreakdown = useMemo(() => computeAdminSupportCounts(tickets), [tickets]);
 
-  const handleSaveTicket = async () => {
+  const openTicket = useCallback(
+    async (t: SupportTicket) => {
+      latestTicketIdRef.current = t.id;
+      setActiveTicket(t);
+      setResponseText(t.admin_response);
+      setNextStatus(t.status);
+      setNextPriority(t.priority);
+      setReplyLang(isBn ? 'bn' : 'en');
+      setNewNote('');
+      setNotesError(null);
+      setHistoryOpen(false);
+      setLoadingNotes(true);
+      const nRes = await fetchTicketNotes(t.id);
+      if (latestTicketIdRef.current !== t.id) return;
+      if (nRes.ok && nRes.data) {
+        setNotes(nRes.data);
+      } else {
+        setNotes([]);
+        setNotesError(
+          nRes.message ??
+            (isBn ? 'অভ্যন্তরীণ নোট লোড করা যায়নি।' : 'Failed to load internal notes.')
+        );
+      }
+      setLoadingNotes(false);
+    },
+    [isBn]
+  );
+
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    const ticketId = params.get('ticket');
+    if (!ticketId) {
+      lastOpenedDeepLinkRef.current = null;
+      return;
+    }
+    if (tickets.length === 0 || lastOpenedDeepLinkRef.current === ticketId) return;
+    const match = tickets.find((tk) => tk.id === ticketId);
+    if (!match) return;
+
+    lastOpenedDeepLinkRef.current = ticketId;
+    void openTicket(match);
+    params.delete('ticket');
+    const qs = params.toString();
+    navigate(`${location.pathname}${qs ? `?${qs}` : ''}`, { replace: true });
+  }, [location.pathname, location.search, navigate, openTicket, tickets]);
+
+  const handleSaveTicket = async (overrideStatus?: SupportTicketStatus) => {
     if (!activeTicket) return;
+    const isQuickStatusOnly = Boolean(overrideStatus);
+    const statusToSave = overrideStatus ?? nextStatus;
+    const priorityToSave = isQuickStatusOnly ? activeTicket.priority : nextPriority;
+    const responseToSave = isQuickStatusOnly ? activeTicket.admin_response : responseText;
+
     setBusy(true);
     const res = await updateSupportTicket(
-      { id: activeTicket.id, status: nextStatus, priority: nextPriority, admin_response: responseText },
+      {
+        id: activeTicket.id,
+        status: statusToSave,
+        priority: priorityToSave,
+        admin_response: responseToSave,
+      },
       meta
     );
     setBusy(false);
     if (res.ok && res.data) {
       const updated = res.data;
-      toast.success(isBn ? 'টিকেট আপডেট হয়েছে' : 'Ticket updated.');
+      toast.success(
+        isQuickStatusOnly
+          ? isBn
+            ? `স্ট্যাটাস পরিবর্তন হয়েছে: ${getTicketStatusMeta(updated.status, true).label}`
+            : `Status changed to ${getTicketStatusMeta(updated.status, false).label}`
+          : isBn
+            ? 'টিকেট আপডেট হয়েছে'
+            : 'Ticket updated.'
+      );
       setActiveTicket(updated);
+      setNextStatus(updated.status);
+      if (!isQuickStatusOnly) {
+        setNextPriority(updated.priority);
+        setResponseText(updated.admin_response);
+      }
       setTickets((prev) => prev.map((tk) => (tk.id === updated.id ? updated : tk)));
+      setHistoryRefreshKey((k) => k + 1);
+      emitSupportCountsUpdated();
     } else toast.error(res.message ?? 'Update failed.');
+  };
+
+  const handleApplyReplyTemplate = (tpl: AdminReplyTemplate) => {
+    setResponseText(replyLang === 'bn' ? tpl.bodyBn : tpl.bodyEn);
+    if (tpl.suggestedStatus) {
+      setNextStatus(tpl.suggestedStatus);
+    }
+    toast.success(
+      isBn
+        ? 'উত্তরের টেমপ্লেট বসানো হয়েছে। সেভ করার আগে চাইলে এডিট করুন।'
+        : 'Reply template inserted. Edit if needed, then click Save Response.'
+    );
+  };
+
+  const handleCopyText = async (value: string, labelBn: string, labelEn: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      toast.success(isBn ? `${labelBn} কপি হয়েছে` : `${labelEn} copied`);
+    } catch {
+      toast.error(isBn ? 'কপি করা যায়নি' : 'Unable to copy');
+    }
   };
 
   const filteredTickets = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return tickets;
-    return tickets.filter(
-      (tk) =>
+    const list = tickets.filter((tk) => {
+      if (statusFilter !== 'all' && tk.status !== statusFilter) return false;
+      if (priorityFilter !== 'all' && tk.priority !== priorityFilter) return false;
+
+      const isDone = tk.status === 'resolved' || tk.status === 'closed';
+      if (quickFilter === 'new' && tk.status !== 'new') return false;
+      if (quickFilter === 'active' && isDone) return false;
+      if (quickFilter === 'resolved' && !isDone) return false;
+      if (quickFilter === 'urgent_open' && (isDone || (tk.priority !== 'urgent' && tk.priority !== 'high'))) {
+        return false;
+      }
+
+      if (!q) return true;
+      return (
         tk.subject.toLowerCase().includes(q) ||
         tk.user_email.toLowerCase().includes(q) ||
-        tk.message.toLowerCase().includes(q)
+        (tk.public_id ?? '').toLowerCase().includes(q) ||
+        tk.message.toLowerCase().includes(q) ||
+        (tk.admin_response ?? '').toLowerCase().includes(q)
+      );
+    });
+
+    return [...list].sort((a, b) => {
+      if (sortBy === 'priority') {
+        const diff = getPriorityRank(b.priority) - getPriorityRank(a.priority);
+        if (diff !== 0) return diff;
+        return Date.parse(b.created_at) - Date.parse(a.created_at);
+      }
+      if (sortBy === 'oldest') {
+        return Date.parse(a.created_at) - Date.parse(b.created_at);
+      }
+      return Date.parse(b.created_at) - Date.parse(a.created_at);
+    });
+  }, [tickets, searchQuery, statusFilter, priorityFilter, quickFilter, sortBy]);
+
+  const handleExportCsv = () => {
+    if (filteredTickets.length === 0) {
+      toast.error(isBn ? 'এক্সপোর্ট করার মতো টিকেট নেই।' : 'No tickets to export.');
+      return;
+    }
+    const headers = [
+      'ID',
+      'Public ID',
+      'User Email',
+      'Category',
+      'Priority',
+      'Status',
+      'Template',
+      'Affected Page',
+      'Subject',
+      'Message',
+      'Admin Response',
+      'Created At',
+      'Updated At',
+      'Resolved At',
+    ];
+    const rows = filteredTickets.map((tk) => {
+      const parsed = parseTicketMessage(tk.message);
+      return [
+        tk.id,
+        tk.public_id ?? '',
+        tk.user_email,
+        tk.category,
+        tk.priority,
+        tk.status,
+        parsed.preset ?? '',
+        parsed.affectedPage ?? '',
+        tk.subject,
+        parsed.body || tk.message,
+        tk.admin_response ?? '',
+        tk.created_at,
+        tk.updated_at ?? '',
+        tk.resolved_at ?? '',
+      ];
+    });
+    const csv = buildCsvDocument(headers, rows);
+    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `betonhisab-support-tickets-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    toast.success(
+      isBn
+        ? `${filteredTickets.length}টি টিকেট CSV ফাইলে এক্সপোর্ট হয়েছে।`
+        : `Exported ${filteredTickets.length} tickets to CSV.`
     );
-  }, [tickets, searchQuery]);
+  };
 
   const handleAddNote = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -169,11 +409,41 @@ export const AdminSupportPage: React.FC<{ defaultCategory?: CategoryFilter }> = 
     } else toast.error(res.message ?? 'Failed to add note.');
   };
 
-  const statusTone = (status: string) => {
-    if (status === 'resolved' || status === 'closed') return 'text-[#5DC491]';
-    if (status === 'new') return 'text-[#F27E82]';
-    return 'text-[#F0B429]';
+  const statusBadgeClass = (status: SupportTicketStatus) => {
+    if (status === 'resolved' || status === 'closed') {
+      return 'bg-[#30A46C] text-white';
+    }
+    if (status === 'new') return 'bg-[#E5484D] text-white';
+    if (status === 'waiting') return 'bg-[#3B82F6] text-white';
+    return 'bg-[#E5A000] text-[#09090B]';
   };
+
+  const priorityBadgeClass = (priority: SupportTicketPriority) => {
+    if (priority === 'urgent') return 'bg-[#E5484D] text-white';
+    if (priority === 'high') return 'bg-[#E5A000] text-[#09090B]';
+    if (priority === 'normal') return 'bg-[#27272A] text-[#E4E4E7] border border-[#3F3F46]';
+    return 'bg-[#18181B] text-[#A1A1AA] border border-[#2D2D35]';
+  };
+
+  const activeParsed = useMemo(
+    () => (activeTicket ? parseTicketMessage(activeTicket.message) : null),
+    [activeTicket]
+  );
+
+  const hasUnsavedChanges = useMemo(() => {
+    if (!activeTicket) return false;
+    return (
+      nextStatus !== activeTicket.status ||
+      nextPriority !== activeTicket.priority ||
+      responseText.trim() !== (activeTicket.admin_response ?? '').trim()
+    );
+  }, [activeTicket, nextPriority, nextStatus, responseText]);
+
+  const hasActiveFilters =
+    statusFilter !== 'all' ||
+    priorityFilter !== 'all' ||
+    quickFilter !== 'all' ||
+    Boolean(searchQuery.trim());
 
   return (
     <div className="space-y-5">
@@ -183,96 +453,290 @@ export const AdminSupportPage: React.FC<{ defaultCategory?: CategoryFilter }> = 
         iconAccent="amber"
         description={
           isBn
-            ? 'কোনো ফেক টিকেট দেখানো হয় না। শুধুমাত্র ডাটাবেসে সংরক্ষিত আসল অনুরোধ প্রদর্শিত হয়।'
-            : 'Real user support tickets from public.support_tickets with separate internal admin notes.'
+            ? 'ডাটাবেসে সংরক্ষিত আসল টিকেট, বাগ টেমপ্লেট, ডিভাইস তথ্য এবং এক-ক্লিক উত্তর ব্যবস্থাপনা।'
+            : 'Manage real user tickets, bug templates, device diagnostics, quick replies, and internal notes.'
         }
         actions={
-          <button
-            type="button"
-            onClick={() => void loadTickets()}
-            className="admin-secondary-btn inline-flex items-center gap-1.5 px-3 py-1.5"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>{isBn ? 'রিফ্রেশ' : 'Refresh'}</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              className="admin-secondary-btn inline-flex items-center gap-1.5 px-3 py-1.5"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>{isBn ? 'CSV' : 'Export CSV'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadTickets()}
+              className="admin-secondary-btn inline-flex items-center gap-1.5 px-3 py-1.5"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>{isBn ? 'রিফ্রেশ' : 'Refresh'}</span>
+            </button>
+          </div>
         }
       />
 
-      {errorMsg && <AdminErrorBanner variant="warning" title={isBn ? 'সেটআপ প্রয়োজন' : 'Setup Required'} message={errorMsg} />}
+      {errorMsg && (
+        <AdminErrorBanner
+          variant="warning"
+          title={isBn ? 'সেটআপ প্রয়োজন' : 'Setup Required'}
+          message={errorMsg}
+        />
+      )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+      {/* Clickable KPI Summary Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        {(
+          [
+            {
+              key: 'all' as QuickMetricFilter,
+              label: isBn ? 'মোট টিকেট' : 'Total Tickets',
+              value: metrics.total,
+              hint: isBn
+                ? `${metrics.repliedCount}টিতে উত্তর দেওয়া হয়েছে`
+                : `${metrics.repliedCount} with admin reply`,
+              icon: <Inbox className="h-3.5 w-3.5" />,
+              accent: 'blue' as const,
+            },
+            {
+              key: 'new' as QuickMetricFilter,
+              label: isBn ? 'নতুন (অপেক্ষমাণ)' : 'New Unreviewed',
+              value: metrics.newCount,
+              hint: isBn ? 'দ্রুত দেখার জন্য ক্লিক করুন' : 'Click to filter new items',
+              icon: <Sparkles className="h-3.5 w-3.5" />,
+              accent: 'red' as const,
+            },
+            {
+              key: 'active' as QuickMetricFilter,
+              label: isBn ? 'সক্রিয় / চলমান' : 'Active Open',
+              value: metrics.activeCount,
+              hint: isBn
+                ? `${metrics.resolvedCount}টি সমাধান/বন্ধ`
+                : `${metrics.resolvedCount} resolved/closed`,
+              icon: <Clock3 className="h-3.5 w-3.5" />,
+              accent: 'amber' as const,
+            },
+            {
+              key: 'urgent_open' as QuickMetricFilter,
+              label: isBn ? 'জরুরি ও বেশি গুরুত্ব' : 'High / Urgent Open',
+              value: metrics.urgentOpenCount,
+              hint: isBn ? 'অসমাপ্ত জরুরি টিকেট' : 'Open high/urgent priority',
+              icon: <AlertTriangle className="h-3.5 w-3.5" />,
+              accent: 'red' as const,
+            },
+          ]
+        ).map((card) => {
+          const isSelected = quickFilter === card.key;
+          return (
+            <button
+              key={card.key}
+              type="button"
+              onClick={() => {
+                setQuickFilter(card.key);
+                if (card.key !== 'all') {
+                  setStatusFilter('all');
+                  setPriorityFilter('all');
+                }
+              }}
+              className={`text-left rounded-[var(--admin-radius-card)] transition-shadow ${
+                isSelected ? 'ring-2 ring-[#5E9EF5]/80' : ''
+              }`}
+            >
+              <AdminStatCard
+                label={card.label}
+                value={card.value}
+                hint={card.hint}
+                icon={card.icon}
+                accent={card.accent}
+              />
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Live Incoming Breakdown Strip (when viewing all categories) */}
+      {category === 'all' && !loading && tickets.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {(
+            [
+              {
+                to: '/admin/support?category=group_support',
+                label: isBn ? 'সাপোর্ট' : 'Support',
+                newCount: categoryBreakdown.supportNew,
+                openCount: categoryBreakdown.supportOpen,
+              },
+              {
+                to: '/admin/support/feedback',
+                label: isBn ? 'ফিডব্যাক' : 'Feedback',
+                newCount: categoryBreakdown.feedbackNew,
+                openCount: categoryBreakdown.feedbackOpen,
+              },
+              {
+                to: '/admin/support/bugs',
+                label: isBn ? 'বাগ রিপোর্ট' : 'Bug Reports',
+                newCount: categoryBreakdown.bugNew,
+                openCount: categoryBreakdown.bugOpen,
+              },
+            ]
+          ).map((bucket) => (
+            <button
+              key={bucket.to}
+              type="button"
+              onClick={() => navigate(bucket.to)}
+              className="inline-flex items-center gap-2 rounded-[var(--admin-radius-control)] border border-[#2C2C35] bg-[#141418] px-3 py-1.5 text-[#E4E4E7] hover:border-[#E5484D] transition-colors"
+            >
+              <span className="font-medium">{bucket.label}</span>
+              {bucket.newCount > 0 ? (
+                <span className="inline-flex items-center rounded bg-[#E5484D] px-1.5 py-0.5 text-[10px] font-bold text-white tabular-nums">
+                  {bucket.newCount} {isBn ? 'নতুন' : 'new'}
+                </span>
+              ) : (
+                <span className="text-[11px] text-[#A1A1AA] tabular-nums">
+                  {bucket.openCount} {isBn ? 'খোলা' : 'open'}
+                </span>
+              )}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Search + 2-per-row Filters */}
+      <div className="space-y-2.5">
         <AdminSearchInput
           value={searchQuery}
           onChange={setSearchQuery}
-          placeholder={isBn ? 'বিষয়, ইমেইল বা বার্তা খুঁজুন...' : 'Search subject, email, or message...'}
+          placeholder={
+            isBn
+              ? 'বিষয়, ইমেইল, ID বা বার্তা খুঁজুন...'
+              : 'Search subject, email, public ID, or message...'
+          }
           ariaLabel={isBn ? 'টিকেট খুঁজুন' : 'Search tickets'}
           clearLabel={isBn ? 'সার্চ মুছুন' : 'Clear search'}
         />
-        <div className="grid grid-cols-2 gap-2.5">
-          <ModernSelect
-            variant="admin"
-            ariaLabel={isBn ? 'বিভাগ ফিল্টার' : 'Filter by category'}
-            value={category}
-            onChange={(val) => {
-              const nextCat = val as CategoryFilter;
-              const hasAdminSelectLayer = Boolean(
-                location.state &&
-                  typeof location.state === 'object' &&
-                  '__smStack' in location.state &&
-                  Array.isArray((location.state as { __smStack?: unknown[] }).__smStack) &&
-                  (location.state as { __smStack?: { id?: string }[] }).__smStack?.some(
-                    (e) => typeof e?.id === 'string' && e.id.startsWith('admin-select-')
-                  )
-              );
-              const dedicatedPath = SUPPORT_CATEGORY_ROUTES[nextCat];
-              if (dedicatedPath) {
-                if (dedicatedPath !== location.pathname || location.search) {
-                  navigate(dedicatedPath, { replace: hasAdminSelectLayer });
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-2 gap-2.5">
+            <ModernSelect
+              variant="admin"
+              ariaLabel={isBn ? 'বিভাগ ফিল্টার' : 'Filter by category'}
+              value={category}
+              onChange={(val) => {
+                const nextCat = val as CategoryFilter;
+                const hasAdminSelectLayer = Boolean(
+                  location.state &&
+                    typeof location.state === 'object' &&
+                    '__smStack' in location.state &&
+                    Array.isArray((location.state as { __smStack?: unknown[] }).__smStack) &&
+                    (location.state as { __smStack?: { id?: string }[] }).__smStack?.some(
+                      (e) => typeof e?.id === 'string' && e.id.startsWith('admin-select-')
+                    )
+                );
+                const dedicatedPath = SUPPORT_CATEGORY_ROUTES[nextCat];
+                if (dedicatedPath) {
+                  if (dedicatedPath !== location.pathname || location.search) {
+                    navigate(dedicatedPath, { replace: hasAdminSelectLayer });
+                  } else {
+                    setCategory(nextCat);
+                  }
                 } else {
-                  setCategory(nextCat);
+                  const targetUrl = `/admin/support?category=${encodeURIComponent(nextCat)}`;
+                  if (`${location.pathname}${location.search}` !== targetUrl) {
+                    navigate(targetUrl, { replace: hasAdminSelectLayer });
+                  } else {
+                    setCategory(nextCat);
+                  }
                 }
-              } else {
-                const targetUrl = `/admin/support?category=${encodeURIComponent(nextCat)}`;
-                if (`${location.pathname}${location.search}` !== targetUrl) {
-                  navigate(targetUrl, { replace: hasAdminSelectLayer });
-                } else {
-                  setCategory(nextCat);
-                }
-              }
-            }}
-            options={[
-              { value: 'all', label: isBn ? 'সব বিভাগ' : 'All Categories' },
-              { value: 'support', label: isBn ? 'সাপোর্ট' : 'Support' },
-              { value: 'feedback', label: isBn ? 'ফিডব্যাক' : 'Feedback' },
-              { value: 'bug_report', label: isBn ? 'বাগ রিপোর্ট' : 'Bug Reports' },
-              { value: 'feature_request', label: isBn ? 'ফিচার অনুরোধ' : 'Feature Requests' },
-              { value: 'contact', label: isBn ? 'যোগাযোগ' : 'Contact' },
-            ]}
-            menuMinWidth={190}
-          />
-          <ModernSelect
-            variant="admin"
-            ariaLabel={isBn ? 'স্ট্যাটাস ফিল্টার' : 'Filter by status'}
-            value={statusFilter}
-            onChange={(val) => setStatusFilter(val)}
-            options={[
-              { value: 'all', label: isBn ? 'সব স্ট্যাটাস' : 'All Statuses' },
-              { value: 'new', label: 'New' },
-              { value: 'open', label: 'Open' },
-              { value: 'in_progress', label: 'In Progress' },
-              { value: 'waiting', label: 'Waiting' },
-              { value: 'resolved', label: 'Resolved' },
-              { value: 'closed', label: 'Closed' },
-            ]}
-            menuMinWidth={170}
-          />
+              }}
+              options={[
+                { value: 'all', label: isBn ? 'সব বিভাগ' : 'All Categories' },
+                { value: 'group_support', label: isBn ? 'সব সাপোর্ট ও যোগাযোগ' : 'All Support & Contact' },
+                { value: 'group_feedback', label: isBn ? 'সব ফিডব্যাক ও ফিচার' : 'All Feedback & Features' },
+                { value: 'support', label: getTicketCategoryLabel('support', isBn) },
+                { value: 'contact', label: getTicketCategoryLabel('contact', isBn) },
+                { value: 'feedback', label: getTicketCategoryLabel('feedback', isBn) },
+                { value: 'feature_request', label: getTicketCategoryLabel('feature_request', isBn) },
+                { value: 'bug_report', label: getTicketCategoryLabel('bug_report', isBn) },
+              ]}
+              menuMinWidth={210}
+            />
+            <ModernSelect
+              variant="admin"
+              ariaLabel={isBn ? 'স্ট্যাটাস ফিল্টার' : 'Filter by status'}
+              value={statusFilter}
+              onChange={(val) => {
+                setStatusFilter(val);
+                if (val !== 'all') setQuickFilter('all');
+              }}
+              options={[
+                { value: 'all', label: isBn ? 'সব স্ট্যাটাস' : 'All Statuses' },
+                { value: 'new', label: getTicketStatusMeta('new', isBn).label },
+                { value: 'open', label: getTicketStatusMeta('open', isBn).label },
+                { value: 'in_progress', label: getTicketStatusMeta('in_progress', isBn).label },
+                { value: 'waiting', label: getTicketStatusMeta('waiting', isBn).label },
+                { value: 'resolved', label: getTicketStatusMeta('resolved', isBn).label },
+                { value: 'closed', label: getTicketStatusMeta('closed', isBn).label },
+              ]}
+              menuMinWidth={170}
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <ModernSelect
+              variant="admin"
+              ariaLabel={isBn ? 'গুরুত্ব ফিল্টার' : 'Filter by priority'}
+              value={priorityFilter}
+              onChange={(val) => {
+                setPriorityFilter(val as 'all' | SupportTicketPriority);
+                if (val !== 'all') setQuickFilter('all');
+              }}
+              options={[
+                { value: 'all', label: isBn ? 'সব গুরুত্ব' : 'All Priorities' },
+                { value: 'urgent', label: getTicketPriorityLabel('urgent', isBn) },
+                { value: 'high', label: getTicketPriorityLabel('high', isBn) },
+                { value: 'normal', label: getTicketPriorityLabel('normal', isBn) },
+                { value: 'low', label: getTicketPriorityLabel('low', isBn) },
+              ]}
+              menuMinWidth={160}
+            />
+            <ModernSelect
+              variant="admin"
+              ariaLabel={isBn ? 'সাজানোর ক্রম' : 'Sort tickets'}
+              value={sortBy}
+              onChange={(val) => setSortBy(val as SortOption)}
+              options={[
+                { value: 'newest', label: isBn ? 'সর্বশেষ আগে' : 'Newest First' },
+                { value: 'oldest', label: isBn ? 'পুরনো আগে' : 'Oldest First' },
+                { value: 'priority', label: isBn ? 'বেশি গুরুত্ব আগে' : 'Highest Priority' },
+              ]}
+              menuMinWidth={170}
+            />
+          </div>
         </div>
       </div>
 
       <AdminCard
-        title={`${isBn ? 'টিকেট তালিকা' : 'Tickets'} (${filteredTickets.length})`}
+        title={`${isBn ? 'টিকেট তালিকা' : 'Tickets'} (${filteredTickets.length})${
+          metrics.newCount > 0 ? ` · ${metrics.newCount} ${isBn ? 'নতুন' : 'new'}` : ''
+        }`}
         icon={<Inbox className="h-3.5 w-3.5" />}
         iconAccent="amber"
+        right={
+          hasActiveFilters ? (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setStatusFilter('all');
+                setPriorityFilter('all');
+                setQuickFilter('all');
+              }}
+              className="admin-secondary-btn inline-flex items-center gap-1 px-2.5 py-1 text-[11px]"
+            >
+              <X className="h-3 w-3" />
+              <span>{isBn ? 'ফিল্টার মুছুন' : 'Reset'}</span>
+            </button>
+          ) : undefined
+        }
       >
         {loading ? (
           <AdminLoadingRows rows={5} />
@@ -288,28 +752,77 @@ export const AdminSupportPage: React.FC<{ defaultCategory?: CategoryFilter }> = 
           />
         ) : (
           <div className="divide-y divide-[#232329]">
-            {filteredTickets.map((tk) => (
-              <button
-                key={tk.id}
-                type="button"
-                onClick={() => void openTicket(tk)}
-                className="w-full py-3 text-left flex items-center justify-between gap-4 hover:bg-[#1A1A20]/55 -mx-2 px-2 rounded-[var(--admin-radius-control)] transition-colors"
-              >
-                <div className="min-w-0">
-                  <p className="text-[13px] font-medium text-[#F4F4F5] truncate">{tk.subject}</p>
-                  <p className="text-xs text-[#A1A1AA] truncate mt-0.5">
-                    {tk.user_email} · {tk.category.replace('_', ' ')} · {tk.priority}
-                  </p>
-                </div>
-                <span className={`text-xs font-semibold capitalize shrink-0 ${statusTone(tk.status)}`}>
-                  {tk.status.replace('_', ' ')}
-                </span>
-              </button>
-            ))}
+            {filteredTickets.map((tk) => {
+              const parsed = parseTicketMessage(tk.message);
+              const ageText = formatTicketAge(tk.created_at, isBn);
+              const hasReply = Boolean(tk.admin_response?.trim());
+              return (
+                <button
+                  key={tk.id}
+                  type="button"
+                  onClick={() => void openTicket(tk)}
+                  className={`w-full py-3.5 text-left flex flex-col gap-2 -mx-2 px-2 rounded-[var(--admin-radius-control)] transition-colors ${
+                    tk.status === 'new'
+                      ? 'bg-[#E5484D]/[0.07] hover:bg-[#E5484D]/[0.13]'
+                      : 'hover:bg-[#1A1A20]/55'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[13px] font-semibold text-[#F4F4F5] truncate">
+                        {tk.subject}
+                      </p>
+                      <p className="text-xs text-[#A1A1AA] line-clamp-1 mt-0.5">
+                        {parsed.body || tk.message}
+                      </p>
+                    </div>
+                    <span
+                      className={`shrink-0 inline-flex items-center rounded px-2 py-0.5 text-[10.5px] font-semibold ${statusBadgeClass(tk.status)}`}
+                    >
+                      {getTicketStatusMeta(tk.status, isBn).label}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#A1A1AA]">
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      <span
+                        className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold ${priorityBadgeClass(tk.priority)}`}
+                      >
+                        {getTicketPriorityLabel(tk.priority, isBn)}
+                      </span>
+                      <span className="inline-flex items-center rounded bg-[#27272A] px-1.5 py-0.5 text-[10px] font-medium text-[#E4E4E7]">
+                        {getTicketCategoryLabel(tk.category, isBn)}
+                      </span>
+                      {parsed.affectedPage && (
+                        <span className="inline-flex items-center gap-1 rounded bg-[#18181B] border border-[#2D2D35] px-1.5 py-0.5 text-[10px] text-[#D4D4D8]">
+                          <MapPin className="h-2.5 w-2.5 text-[#5E9EF5]" />
+                          {getAffectedPageLabel(parsed.affectedPage, isBn)}
+                        </span>
+                      )}
+                      {hasReply && (
+                        <span className="inline-flex items-center gap-1 rounded bg-[#30A46C]/20 border border-[#30A46C]/45 px-1.5 py-0.5 text-[10px] font-semibold text-[#86EFAC]">
+                          <CheckCircle2 className="h-2.5 w-2.5" />
+                          {isBn ? 'উত্তর দেওয়া হয়েছে' : 'Replied'}
+                        </span>
+                      )}
+                      <span className="truncate max-w-[200px]">{tk.user_email}</span>
+                      {tk.public_id && (
+                        <span className="font-mono text-[10px] text-[#71717A]">{tk.public_id}</span>
+                      )}
+                    </div>
+                    <span className="inline-flex items-center gap-1 tabular-nums text-[#71717A] shrink-0">
+                      <Clock3 className="h-3 w-3" />
+                      {ageText || new Date(tk.created_at).toLocaleDateString()}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
           </div>
         )}
       </AdminCard>
 
+      {/* Ticket Detail Drawer */}
       {activeTicket && (
         <div className="fixed inset-0 z-50 flex justify-end">
           <div
@@ -320,11 +833,64 @@ export const AdminSupportPage: React.FC<{ defaultCategory?: CategoryFilter }> = 
           />
           <div className="relative z-10 w-full max-w-lg h-full overflow-y-auto admin-scroll-area bg-[#0F0F12] border-l border-[#232329] p-5 sm:p-6 space-y-5">
             <div className="flex items-start justify-between gap-3 border-b border-[#232329] pb-4">
-              <div className="min-w-0">
-                <h2 className="text-base font-semibold text-[#F4F4F5]">{activeTicket.subject}</h2>
-                <p className="text-xs text-[#A1A1AA] mt-0.5">
+              <div className="min-w-0 space-y-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    className={`inline-flex items-center rounded px-2 py-0.5 text-[10.5px] font-semibold ${statusBadgeClass(activeTicket.status)}`}
+                  >
+                    {getTicketStatusMeta(activeTicket.status, isBn).label}
+                  </span>
+                  <span
+                    className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold ${priorityBadgeClass(activeTicket.priority)}`}
+                  >
+                    {getTicketPriorityLabel(activeTicket.priority, isBn)}
+                  </span>
+                  <span className="inline-flex items-center rounded bg-[#27272A] px-2 py-0.5 text-[10px] font-medium text-[#E4E4E7]">
+                    {getTicketCategoryLabel(activeTicket.category, isBn)}
+                  </span>
+                </div>
+                <h2 className="text-base font-semibold text-[#F4F4F5] leading-snug">
+                  {activeTicket.subject}
+                </h2>
+                <p className="text-xs text-[#A1A1AA]">
                   {activeTicket.user_email} · {new Date(activeTicket.created_at).toLocaleString()}
                 </p>
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopyText(activeTicket.user_email, 'ইমেইল', 'Email')
+                    }
+                    className="admin-secondary-btn inline-flex items-center gap-1 px-2 py-1 text-[10.5px]"
+                  >
+                    <Copy className="h-3 w-3" />
+                    <span>{isBn ? 'ইমেইল কপি' : 'Copy Email'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopyText(
+                        activeTicket.public_id || activeTicket.id,
+                        'টিকেট ID',
+                        'Ticket ID'
+                      )
+                    }
+                    className="admin-secondary-btn inline-flex items-center gap-1 px-2 py-1 text-[10.5px]"
+                  >
+                    <Copy className="h-3 w-3" />
+                    <span>
+                      {activeTicket.public_id || `${activeTicket.id.slice(0, 8)}…`}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHistoryOpen(true)}
+                    className="admin-secondary-btn inline-flex items-center gap-1 px-2 py-1 text-[10.5px]"
+                  >
+                    <History className="h-3 w-3" />
+                    <span>{isBn ? 'হিস্ট্রি' : 'History'}</span>
+                  </button>
+                </div>
               </div>
               <button
                 type="button"
@@ -333,26 +899,97 @@ export const AdminSupportPage: React.FC<{ defaultCategory?: CategoryFilter }> = 
                   if (!busy) setActiveTicket(null);
                 }}
                 aria-label="Close ticket"
-                className="rounded-[var(--admin-radius-control)] border border-[#3F3F46] bg-[#27272A] p-1.5 text-white hover:bg-[#3F3F46] transition-colors disabled:opacity-50"
+                className="rounded-[var(--admin-radius-control)] border border-[#3F3F46] bg-[#27272A] p-1.5 text-white hover:bg-[#3F3F46] transition-colors disabled:opacity-50 shrink-0"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
+            {/* Parsed Metadata Tags */}
+            {(activeParsed?.preset || activeParsed?.affectedPage) && (
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {activeParsed.preset && (
+                  <span className="inline-flex items-center gap-1.5 rounded-[var(--admin-radius-control)] bg-[#141418] border border-[#2D2D35] px-2.5 py-1 text-[#E4E4E7]">
+                    <Tag className="h-3 w-3 text-[#F0B429]" />
+                    <span>{activeParsed.preset}</span>
+                  </span>
+                )}
+                {activeParsed.affectedPage && (
+                  <span className="inline-flex items-center gap-1.5 rounded-[var(--admin-radius-control)] bg-[#141418] border border-[#2D2D35] px-2.5 py-1 text-[#E4E4E7]">
+                    <MapPin className="h-3 w-3 text-[#5E9EF5]" />
+                    <span>{getAffectedPageLabel(activeParsed.affectedPage, isBn)}</span>
+                  </span>
+                )}
+              </div>
+            )}
+
+            {/* User Message */}
             <div className="space-y-1.5">
               <p className="text-[11px] font-medium text-[#D4D4D8] flex items-center gap-2">
-                <span className="flex h-5 w-5 items-center justify-center rounded bg-[#3B82F6] text-white shrink-0" aria-hidden="true">
+                <span
+                  className="flex h-5 w-5 items-center justify-center rounded bg-[#3B82F6] text-white shrink-0"
+                  aria-hidden="true"
+                >
                   <MessageSquare className="h-3 w-3" />
                 </span>
                 <span>{isBn ? 'ব্যবহারকারীর বার্তা' : 'User Message'}</span>
               </p>
-              <p className="text-[13px] text-[#F4F4F5] whitespace-pre-wrap leading-relaxed bg-[#141418] border border-[#232329] rounded-[var(--admin-radius-control)] p-3.5">
-                {activeTicket.message}
+              <p className="text-[13px] text-[#F4F4F5] whitespace-pre-wrap leading-relaxed bg-[#141418] border border-[#232329] rounded-[var(--admin-radius-control)] p-3.5 select-text">
+                {activeParsed?.body || activeTicket.message}
               </p>
             </div>
 
+            {/* Structured Device Diagnostics */}
+            {activeParsed && activeParsed.diagnostics.length > 0 && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-medium text-[#A1A1AA] flex items-center gap-2">
+                  <span
+                    className="flex h-5 w-5 items-center justify-center rounded bg-[#27272A] text-white shrink-0"
+                    aria-hidden="true"
+                  >
+                    <Smartphone className="h-3 w-3" />
+                  </span>
+                  <span>{isBn ? 'ডিভাইস ডায়াগনস্টিকস' : 'Device Diagnostics'}</span>
+                </p>
+                <div className="rounded-[var(--admin-radius-control)] border border-[#232329] bg-[#0A0A0D] p-3 space-y-1 font-mono text-[11px] text-[#D4D4D8] select-text">
+                  {activeParsed.diagnostics.map((line, i) => (
+                    <p key={i} className="break-words">
+                      {line}
+                    </p>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Admin Actions */}
             {can('manage_support') && (
-              <div className="space-y-3">
+              <div className="space-y-3 border-t border-[#232329] pt-4">
+                <div className="space-y-1.5">
+                  <p className="text-[11px] font-medium text-[#A1A1AA]">
+                    {isBn ? 'দ্রুত স্ট্যাটাস পরিবর্তন (এক-ক্লিকে সেভ)' : 'Quick Status Actions (saves immediately)'}
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {QUICK_STATUS_OPTIONS.map((opt) => {
+                      const isCurrent = activeTicket.status === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          disabled={busy || isCurrent}
+                          onClick={() => void handleSaveTicket(opt.value)}
+                          className={`rounded-[var(--admin-radius-control)] px-2.5 py-1 text-[11px] font-semibold border transition-colors disabled:opacity-55 ${
+                            isCurrent
+                              ? 'bg-[#30A46C] border-[#30A46C] text-white'
+                              : 'bg-[#18181B] border-[#2D2D35] text-[#E4E4E7] hover:border-[#52525B]'
+                          }`}
+                        >
+                          {isBn ? opt.labelBn : opt.labelEn}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 <div className="grid grid-cols-2 gap-2.5">
                   <ModernSelect
                     variant="admin"
@@ -360,12 +997,12 @@ export const AdminSupportPage: React.FC<{ defaultCategory?: CategoryFilter }> = 
                     value={nextStatus}
                     onChange={(val) => setNextStatus(val as SupportTicketStatus)}
                     options={[
-                      { value: 'new', label: 'New' },
-                      { value: 'open', label: 'Open' },
-                      { value: 'in_progress', label: 'In Progress' },
-                      { value: 'waiting', label: 'Waiting' },
-                      { value: 'resolved', label: 'Resolved' },
-                      { value: 'closed', label: 'Closed' },
+                      { value: 'new', label: getTicketStatusMeta('new', isBn).label },
+                      { value: 'open', label: getTicketStatusMeta('open', isBn).label },
+                      { value: 'in_progress', label: getTicketStatusMeta('in_progress', isBn).label },
+                      { value: 'waiting', label: getTicketStatusMeta('waiting', isBn).label },
+                      { value: 'resolved', label: getTicketStatusMeta('resolved', isBn).label },
+                      { value: 'closed', label: getTicketStatusMeta('closed', isBn).label },
                     ]}
                     menuMinWidth={160}
                   />
@@ -375,44 +1012,133 @@ export const AdminSupportPage: React.FC<{ defaultCategory?: CategoryFilter }> = 
                     value={nextPriority}
                     onChange={(val) => setNextPriority(val as SupportTicketPriority)}
                     options={[
-                      { value: 'low', label: 'Low' },
-                      { value: 'normal', label: 'Normal' },
-                      { value: 'high', label: 'High' },
-                      { value: 'urgent', label: 'Urgent' },
+                      { value: 'low', label: getTicketPriorityLabel('low', isBn) },
+                      { value: 'normal', label: getTicketPriorityLabel('normal', isBn) },
+                      { value: 'high', label: getTicketPriorityLabel('high', isBn) },
+                      { value: 'urgent', label: getTicketPriorityLabel('urgent', isBn) },
                     ]}
                     menuMinWidth={140}
                   />
                 </div>
-                <textarea
-                  rows={3}
-                  className="admin-input resize-none"
-                  placeholder={isBn ? 'ব্যবহারকারীকে দেখানোর জন্য উত্তর লিখুন...' : 'Reply visible to user...'}
-                  value={responseText}
-                  onChange={(e) => setResponseText(e.target.value)}
-                />
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleSaveTicket()}
-                  className="admin-primary-btn inline-flex items-center gap-1.5 px-3.5 py-2"
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  <span>{busy ? (isBn ? 'সংরক্ষণ হচ্ছে...' : 'Saving...') : (isBn ? 'উত্তর সংরক্ষণ' : 'Save Response')}</span>
-                </button>
+
+                {/* Canned Reply Templates */}
+                <div className="space-y-2 rounded-[var(--admin-radius-control)] border border-[#232329] bg-[#141418] p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-[#D4D4D8]">
+                      {isBn ? 'দ্রুত উত্তরের টেমপ্লেট' : 'Quick Reply Templates'}
+                    </span>
+                    <div className="inline-flex rounded border border-[#2D2D35] bg-[#0F0F12] p-0.5 text-[10px] font-semibold">
+                      <button
+                        type="button"
+                        onClick={() => setReplyLang('bn')}
+                        className={`px-2 py-0.5 rounded-sm transition-colors ${
+                          replyLang === 'bn'
+                            ? 'bg-[#3B82F6] text-white'
+                            : 'text-[#A1A1AA] hover:text-white'
+                        }`}
+                      >
+                        বাংলা
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setReplyLang('en')}
+                        className={`px-2 py-0.5 rounded-sm transition-colors ${
+                          replyLang === 'en'
+                            ? 'bg-[#3B82F6] text-white'
+                            : 'text-[#A1A1AA] hover:text-white'
+                        }`}
+                      >
+                        EN
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {ADMIN_REPLY_TEMPLATES.map((tpl) => {
+                      const tplText = replyLang === 'bn' ? tpl.bodyBn : tpl.bodyEn;
+                      const isApplied = responseText.trim() === tplText.trim();
+                      return (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          onClick={() => handleApplyReplyTemplate(tpl)}
+                          className={`text-left rounded border px-2.5 py-2 text-[11px] font-medium transition-colors truncate ${
+                            isApplied
+                              ? 'border-[#3B82F6] bg-[#3B82F6]/15 text-white'
+                              : 'border-[#2D2D35] bg-[#0F0F12] text-[#E4E4E7] hover:border-[#3B82F6]/70'
+                          }`}
+                        >
+                          {replyLang === 'bn' ? tpl.labelBn : tpl.labelEn}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-[#A1A1AA]">
+                    <span>{isBn ? 'ব্যবহারকারীর জন্য উত্তর' : 'Reply visible to user'}</span>
+                    <span className="tabular-nums">{responseText.length}/2500</span>
+                  </div>
+                  <textarea
+                    rows={4}
+                    maxLength={2500}
+                    className="admin-input resize-y"
+                    placeholder={
+                      isBn
+                        ? 'ব্যবহারকারীকে দেখানোর জন্য উত্তর লিখুন...'
+                        : 'Reply visible to user...'
+                    }
+                    value={responseText}
+                    onChange={(e) => setResponseText(e.target.value)}
+                  />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleSaveTicket()}
+                    className="admin-primary-btn inline-flex items-center gap-1.5 px-3.5 py-2"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    <span>
+                      {busy
+                        ? isBn
+                          ? 'সংরক্ষণ হচ্ছে...'
+                          : 'Saving...'
+                        : isBn
+                          ? 'উত্তর ও স্ট্যাটাস সংরক্ষণ'
+                          : 'Save Response'}
+                    </span>
+                  </button>
+                  {hasUnsavedChanges && (
+                    <span className="text-[11px] font-medium text-[#F0B429]">
+                      {isBn ? 'অসংরক্ষিত পরিবর্তন আছে' : 'Unsaved changes'}
+                    </span>
+                  )}
+                </div>
               </div>
             )}
 
+            {/* Internal Notes (Admin Only) */}
             <div className="border-t border-[#232329] pt-4 space-y-3">
               <h3 className="text-[13px] font-semibold text-[#F4F4F5] flex items-center gap-2">
-                <span className="flex h-6 w-6 items-center justify-center rounded-[var(--admin-radius-control)] bg-[#E5484D] text-white shrink-0" aria-hidden="true">
+                <span
+                  className="flex h-6 w-6 items-center justify-center rounded-[var(--admin-radius-control)] bg-[#E5484D] text-white shrink-0"
+                  aria-hidden="true"
+                >
                   <StickyNote className="h-3.5 w-3.5" />
                 </span>
-                <span>{isBn ? 'অভ্যন্তরীণ নোট (শুধুমাত্র অ্যাডমিন)' : 'Internal Notes (Admin Only)'}</span>
+                <span>
+                  {isBn
+                    ? 'অভ্যন্তরীণ নোট (শুধুমাত্র অ্যাডমিন)'
+                    : 'Internal Notes (Admin Only)'}
+                </span>
               </h3>
               {can('manage_support') && (
                 <form onSubmit={handleAddNote} className="flex gap-2">
                   <input
                     className="admin-input"
+                    maxLength={1500}
                     placeholder={isBn ? 'গোপন অভ্যন্তরীণ নোট...' : 'Private internal note...'}
                     value={newNote}
                     onChange={(e) => setNewNote(e.target.value)}
@@ -436,13 +1162,20 @@ export const AdminSupportPage: React.FC<{ defaultCategory?: CategoryFilter }> = 
               {loadingNotes ? (
                 <AdminLoadingRows rows={2} />
               ) : notes.length === 0 ? (
-                <p className="text-xs text-[#A1A1AA]">{isBn ? 'কোনো অভ্যন্তরীণ নোট নেই।' : 'No internal notes yet.'}</p>
+                <p className="text-xs text-[#A1A1AA]">
+                  {isBn ? 'কোনো অভ্যন্তরীণ নোট নেই।' : 'No internal notes yet.'}
+                </p>
               ) : (
                 <div className="space-y-2">
                   {notes.map((n) => (
-                    <div key={n.id} className="rounded-[var(--admin-radius-control)] border border-[#232329] bg-[#141418] p-3 text-xs">
+                    <div
+                      key={n.id}
+                      className="rounded-[var(--admin-radius-control)] border border-[#232329] bg-[#141418] p-3 text-xs"
+                    >
                       <p className="text-[#F4F4F5] leading-relaxed">{n.note}</p>
-                      <p className="text-[#71717A] mt-1">{n.admin_email} · {new Date(n.created_at).toLocaleString()}</p>
+                      <p className="text-[#71717A] mt-1">
+                        {n.admin_email} · {new Date(n.created_at).toLocaleString()}
+                      </p>
                     </div>
                   ))}
                 </div>
@@ -451,6 +1184,18 @@ export const AdminSupportPage: React.FC<{ defaultCategory?: CategoryFilter }> = 
           </div>
         </div>
       )}
+
+      {/* Ticket Revision History Drawer */}
+      <AdminHistoryDrawer
+        open={historyOpen && Boolean(activeTicket)}
+        onClose={() => setHistoryOpen(false)}
+        title={isBn ? 'টিকেটের পরিবর্তনের ইতিহাস' : 'Ticket Revision History'}
+        subtitle={activeTicket?.subject}
+        targetTable="public.support_tickets"
+        targetId={activeTicket?.id}
+        canRestore={false}
+        refreshKey={historyRefreshKey}
+      />
     </div>
   );
 };

@@ -97,6 +97,9 @@ const ReportsPage = lazy(() =>
 const SalaryPage = lazy(() =>
   import('./pages/SalaryPage').then((m) => ({ default: m.SalaryPage }))
 );
+const SupportCenterPage = lazy(() =>
+  import('./pages/SupportCenterPage').then((m) => ({ default: m.SupportCenterPage }))
+);
 
 const AdminDashboardPage = lazy(() =>
   import('./pages/admin/AdminDashboardPage').then((m) => ({ default: m.AdminDashboardPage }))
@@ -293,6 +296,9 @@ export default function App() {
                           <Route path="/settlement" element={<FinalSettlementPage />} />
                           <Route path="/info" element={<InfoHubPage />} />
                           <Route path="/helplines" element={<Navigate to="/info" replace />} />
+                          <Route path="/support" element={<SupportCenterPage />} />
+                          <Route path="/feedback" element={<Navigate to="/support?tab=feedback" replace />} />
+                          <Route path="/bug-report" element={<Navigate to="/support?tab=bug_report" replace />} />
                         </Route>
                       </Route>
                     </Route>
@@ -340,7 +346,7 @@ export default function App() {
 
                           <Route element={<AdminProtectedRoute requiredPermission="view_support" />}>
                             <Route path="/admin/support" element={<AdminSupportPage defaultCategory="all" />} />
-                            <Route path="/admin/support/feedback" element={<AdminSupportPage defaultCategory="feedback" />} />
+                            <Route path="/admin/support/feedback" element={<AdminSupportPage defaultCategory="group_feedback" />} />
                             <Route path="/admin/support/bugs" element={<AdminSupportPage defaultCategory="bug_report" />} />
                           </Route>
 
